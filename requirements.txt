@@ -1,0 +1,2 @@
+PyYAML>=6.0,<7
+# 按需追加业务系统依赖，如 requests / ldap3 / pypinyin

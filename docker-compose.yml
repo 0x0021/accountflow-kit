@@ -1,0 +1,25 @@
+name: accountflow
+
+# 按实际环境修改宿主机路径；如使用钉钉 dws，需额外挂载 dws 二进制与登录态目录。
+x-common: &common
+  build: .
+  image: accountflow:latest
+  restart: unless-stopped
+  user: "1000:1000"
+  working_dir: /app
+  env_file:
+    - .env
+  volumes:
+    - ./config.yaml:/app/config/config.yaml:ro
+    - ./data:/app/data
+
+services:
+  worker:
+    <<: *common
+    command: ["--config", "/app/config/config.yaml", "--loop"]
+
+  web:
+    <<: *common
+    ports:
+      - "8801:8801"
+    command: ["--config", "/app/config/config.yaml", "--web"]
