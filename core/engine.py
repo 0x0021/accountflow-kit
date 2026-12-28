@@ -11,7 +11,7 @@ account_done  动作已写成功、审批待补；下轮只补审批，绝不重
 done          全流程完成
 skipped       判定不适用（终态）
 waiting       前置条件未满足，已入插件的延迟队列，由 tick() 接管
-failed        动作失败，下轮重试
+failed        动作失败，按失败次数退避后重试（默认 2→5→15→30→60→120→240 分钟）
 """
 from __future__ import annotations
 
@@ -35,6 +35,23 @@ from .registry import HandlerRegistry
 from .state import StateStore
 
 log = logging.getLogger(__name__)
+
+# 失败重试期间的告警节奏：第 1 次失败必发，之后每 N 次再发一次。
+# 首次必须让运维知道要转人工；重试期内的重复失败由退避节奏压住，不必每轮刷屏。
+FAILURE_NOTIFY_EVERY = 6
+
+
+def _should_notify_failure(o: Outcome, attempt: int = 1) -> bool:
+    """这一轮要不要发失败提醒。
+
+    - 非失败结果（成功 / 预览 / 等待）照常发；
+    - 失败第 1 次必发（要人工介入）；
+    - 之后每 ``FAILURE_NOTIFY_EVERY`` 次再发一次，避免退避重试把通知刷爆。
+    """
+    if getattr(o, "result", "") != "failed":
+        return True
+    n = max(1, int(attempt))
+    return n == 1 or n % FAILURE_NOTIFY_EVERY == 0
 
 
 @dataclass
@@ -131,6 +148,18 @@ class Engine:
             log.debug("跳过已处理实例 %s (status=%s)", iid, status)
             result.skipped += 1
             return
+        # 失败退避：failed 不是终态，但也不能每轮无脑重跑。
+        # 重名冲突这类「要人工核实」的失败短期内不会自愈，重跑只会把
+        # 各外部系统与通知渠道反复打一遍（实测一个离职单 41 分钟重跑 19 轮）。
+        # 按失败次数退避，同时保留「条件变化后自动恢复」的能力。
+        attempt = 1
+        if status == "failed":
+            if not self.store.retry_due(iid):
+                log.debug("失败退避中，本轮跳过 %s（下次重试前不重复处理）", iid)
+                result.skipped += 1
+                return
+            attempt = self.store.get_retry_count(iid) + 1
+            log.info("失败重试 %s：第 %s 次", iid, attempt)
         if status == "account_done":
             # 只补审批，绝不重复写号/发凭据
             o = self._retry_approval(item, result, dry_run)
@@ -171,18 +200,21 @@ class Engine:
                 if not dry_run:
                     self.store.mark(iid, "waiting", mark_detail)
             elif o.result == "failed":
+                # 插件显式判失败（重名冲突 / 查无此人）：转人工，记 failed 待重试，
+                # 不写 account_done（避免补审批逻辑误触发）；下次按退避节奏来
                 result.failed += 1
                 o.error = o.message
                 if not dry_run:
-                    self.store.mark(iid, "failed", mark_detail)
+                    self.store.mark_failed(iid, mark_detail, attempt)
             else:
                 result.processed += 1
                 no_approval = any(h.approve_result == "skipped" for h in hrs)
                 if not dry_run:
                     self.store.mark(iid, "done" if no_approval else "account_done", mark_detail)
 
-            # 动作成功后同意审批；失败保留 account_done 下轮补审批
-            if not any(h.approve_result == "skipped" for h in hrs):
+            # 动作成功后同意审批；失败不自动同意——审批通过但账号没建等于静默丢单，
+            # 也会把 failed 状态覆盖成 done，让退避失效、失败被吞掉。
+            if o.result != "failed" and not any(h.approve_result == "skipped" for h in hrs):
                 remark = next((h.approve_remark for h in hrs if h.approve_remark),
                               str(self.cfg.get("app.approve_remark", "")))
                 self._approve_after_action(item, o, result, remark, dry_run)
@@ -202,11 +234,11 @@ class Engine:
             o.action, o.result, o.error = "fail", "failed", repr(exc)
             result.failed += 1
             if not (dry_run or self.store.is_done(iid) or self.store.is_account_done(iid)):
-                self.store.mark(iid, "failed", repr(exc))
+                self.store.mark_failed(iid, repr(exc), attempt)
             log.exception("处理 %s 出现未预期错误", iid)
         finally:
             if o.result:
-                self._emit(o, result)
+                self._emit(o, result, attempt)
 
     def _safe_ctx(self, item: WorkItem, detail: dict, o: Outcome, dry_run: bool) -> HandlerContext:
         return HandlerContext(
@@ -302,15 +334,25 @@ class Engine:
         log.info("延迟队列推进 %s: %s %s", o.instance_id, hr.action, hr.result)
         self._emit(o, result)
 
-    def _emit(self, o: Outcome, result: RunResult) -> None:
+    def _emit(self, o: Outcome, result: RunResult, attempt: int = 1) -> None:
         detail = dict(o.detail or {})
         if o.approve_result:
             detail["approve_result"] = o.approve_result
-        self.store.record_event(
-            o.action, o.result, instance_id=o.instance_id, applicant=o.applicant,
-            username=o.username, email=o.email, group_name=o.group_name,
-            expire_date=o.expire_date, message=o.message, detail=detail or None,
-        )
+        # 失败退避重试会产生逐字相同的事件（同一句错误文案重复 N 遍），
+        # 控制台时间线会被刷屏；同实例同动作同文案只留首条，
+        # 重试次数在 processed 的 retry_count 里看。
+        if o.result != "failed" or not self.store.has_event(
+            o.instance_id, o.action, o.result, o.message
+        ):
+            self.store.record_event(
+                o.action, o.result, instance_id=o.instance_id, applicant=o.applicant,
+                username=o.username, email=o.email, group_name=o.group_name,
+                expire_date=o.expire_date, message=o.message, detail=detail or None,
+            )
+        # 失败告警限流：第 1 次必发，之后每 FAILURE_NOTIFY_EVERY 次再发一次。
+        if not _should_notify_failure(o, attempt):
+            log.debug("失败告警限流，跳过第 %s 次通知 %s", attempt, o.instance_id)
+            return
         if self.notifier.send(o, self.cfg):
             result.notified += 1
 

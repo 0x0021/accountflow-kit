@@ -12,11 +12,12 @@ sys.path.insert(0, str(ROOT))
 
 from core.config import Config  # noqa: E402
 from core.contracts import (  # noqa: E402
-    AccountHandler, HandlerContext, HandlerResult, MatchResult, SkipReason, WorkItem,
+    AccountHandler, HandlerContext, HandlerResult, MatchResult, Outcome, SkipReason,
+    WorkItem,
 )
-from core.engine import Engine  # noqa: E402
+from core.engine import Engine, _should_notify_failure  # noqa: E402
 from core.registry import HandlerRegistry  # noqa: E402
-from core.state import StateStore  # noqa: E402
+from core.state import RETRY_BACKOFF_MINUTES, StateStore  # noqa: E402
 from core.webui import WebServer  # noqa: E402
 from plugins.example_account import ExampleAccountHandler  # noqa: E402
 
@@ -73,6 +74,45 @@ class DemoHandler(AccountHandler):
             action="demo_create", result="ok", message="已开通",
             username=ctx.detail["fields"]["f_user"]["value"],
         )
+
+
+class FailHandler(AccountHandler):
+    """模拟「重名冲突」这类必须人工核实的失败。"""
+
+    name = "fail"
+    priority = 10
+    calls = 0
+
+    def matches(self, ctx):
+        return MatchResult.yes()
+
+    def execute(self, ctx):
+        type(self).calls += 1
+        return HandlerResult(
+            action="demo_create", result="failed", message="重名冲突，需人工核实",
+        )
+
+
+def make_fail_engine(tmp_path, **overrides):
+    """构造一个「永远失败」的引擎，返回 (engine, source, sink, notifier, handler)。"""
+    source = FakeSource([WorkItem("iid-fail")])
+    sink, notifier = FakeSink(), FakeNotifier()
+    reg = HandlerRegistry()
+    handler = FailHandler()
+    FailHandler.calls = 0
+    reg.register(handler)
+    engine = Engine(make_cfg(tmp_path, **overrides), source=source, sink=sink,
+                    notifier=notifier, registry=reg)
+    return engine, source, sink, notifier, handler
+
+
+def expire_backoff(engine, instance_id="iid-fail"):
+    """把退避时间改到过去，模拟退避已到期。"""
+    engine.store.conn.execute(
+        "UPDATE processed SET next_retry_at='2000-01-01 00:00:00' WHERE instance_id=?",
+        (instance_id,),
+    )
+    engine.store.conn.commit()
 
 
 def make_cfg(tmp_path: Path, **overrides) -> Config:
@@ -263,3 +303,135 @@ def test_web_dependency_status_and_login_guide(tmp_path):
             httpd.shutdown()
             httpd.server_close()
             store.close()
+
+
+# ---------- 失败退避（failed 不是终态，但不能每轮无脑重跑） ----------
+
+def test_failed_backoff_skips_pipeline_until_due(tmp_path):
+    """失败后未到退避时间：整条链路不再重跑，也不重复发通知。"""
+    engine, _source, _sink, notifier, handler = make_fail_engine(tmp_path)
+
+    r1 = engine.run()
+    assert r1.failed == 1
+    assert handler.calls == 1
+    assert engine.store.get_status("iid-fail") == "failed"
+    assert engine.store.get_retry_count("iid-fail") == 1
+    assert engine.store.retry_due("iid-fail") is False
+    assert len(notifier.outcomes) == 1
+
+    # 退避期内再跑一轮：插件不再被调用，通知也不再发
+    r2 = engine.run()
+    assert r2.skipped == 1 and r2.failed == 0
+    assert handler.calls == 1
+    assert len(notifier.outcomes) == 1
+    engine.close()
+
+
+def test_failed_backoff_expires_and_retries(tmp_path):
+    """退避到期后自动重试，失败次数累加，退避档位变长。"""
+    engine, _source, _sink, _notifier, handler = make_fail_engine(tmp_path)
+    engine.run()
+    first_due = engine.store.conn.execute(
+        "SELECT next_retry_at FROM processed WHERE instance_id=?", ("iid-fail",)
+    ).fetchone()[0]
+
+    expire_backoff(engine)
+    r = engine.run()
+    assert r.failed == 1
+    assert handler.calls == 2
+    assert engine.store.get_retry_count("iid-fail") == 2
+    second_due = engine.store.conn.execute(
+        "SELECT next_retry_at FROM processed WHERE instance_id=?", ("iid-fail",)
+    ).fetchone()[0]
+    assert second_due > first_due  # 第 2 次失败排到更晚（2 分钟 → 5 分钟）
+    engine.close()
+
+
+def test_failed_item_is_not_auto_approved(tmp_path):
+    """动作失败不自动同意审批：否则「审批通过但账号没建」等于静默丢单。"""
+    engine, _source, sink, _notifier, _handler = make_fail_engine(tmp_path)
+    engine.run()
+    assert sink.calls == []
+    assert engine.store.get_status("iid-fail") == "failed"
+    engine.close()
+
+
+def test_duplicate_failed_events_are_deduped(tmp_path):
+    """同一句失败文案重复重试，控制台只留首条事件。"""
+    engine, _source, _sink, _notifier, _handler = make_fail_engine(tmp_path)
+    engine.run()
+    expire_backoff(engine)
+    engine.run()
+    expire_backoff(engine)
+    engine.run()
+
+    failed_events = [e for e in engine.store.query_events() if e["result"] == "failed"]
+    assert len(failed_events) == 1
+    assert engine.store.get_retry_count("iid-fail") == 3
+    engine.close()
+
+
+def test_failure_notification_throttle():
+    """失败告警：第 1 次必发，之后每 6 次再发一次。"""
+    o = Outcome(instance_id="x", result="failed")
+    assert _should_notify_failure(o, 1) is True
+    for attempt in range(2, 6):
+        assert _should_notify_failure(o, attempt) is False
+    assert _should_notify_failure(o, 6) is True
+    assert _should_notify_failure(o, 12) is True
+    # 非失败结果照常发
+    assert _should_notify_failure(Outcome(instance_id="x", result="ok"), 3) is True
+
+
+def test_failed_retry_notification_is_throttled(tmp_path):
+    """退避重试期间不重复刷通知（第 2 次失败不发）。"""
+    engine, _source, _sink, notifier, _handler = make_fail_engine(tmp_path)
+    engine.run()
+    assert len(notifier.outcomes) == 1
+    expire_backoff(engine)
+    engine.run()
+    assert len(notifier.outcomes) == 1
+    engine.close()
+
+
+def test_terminal_state_resets_retry_count(tmp_path):
+    """落终态清零重试计数，下次真失败从头退避。"""
+    engine, _source, _sink, _notifier, _handler = make_fail_engine(tmp_path)
+    engine.run()
+    assert engine.store.get_retry_count("iid-fail") == 1
+    engine.store.mark("iid-fail", "done", "已人工处理")
+    assert engine.store.get_retry_count("iid-fail") == 0
+    assert engine.store.conn.execute(
+        "SELECT next_retry_at FROM processed WHERE instance_id=?", ("iid-fail",)
+    ).fetchone()[0] == ""
+    engine.close()
+
+
+def test_backoff_levels_are_ordered():
+    assert RETRY_BACKOFF_MINUTES[0] < RETRY_BACKOFF_MINUTES[-1]
+    assert RETRY_BACKOFF_MINUTES[-1] == 240
+
+
+def test_old_database_gets_backoff_columns(tmp_path):
+    """老库（无退避列）升级后自动补列，不丢历史。"""
+    import sqlite3
+
+    db = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        """CREATE TABLE processed (
+            instance_id TEXT PRIMARY KEY, status TEXT NOT NULL, detail TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"""
+    )
+    conn.execute(
+        "INSERT INTO processed VALUES('old-1','done','x','2026-01-01 00:00:00','2026-01-01 00:00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    store = StateStore(db)
+    cols = {r["name"] for r in store.conn.execute("PRAGMA table_info(processed)").fetchall()}
+    assert {"retry_count", "next_retry_at"} <= cols
+    assert store.get_status("old-1") == "done"
+    assert store.get_retry_count("old-1") == 0
+    store.close()

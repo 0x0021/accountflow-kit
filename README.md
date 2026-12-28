@@ -16,7 +16,7 @@ core/webui*.py          通用 Web 控制台（事件/统计/日志/设置/导�
 adapters/dingtalk_dws.py 钉钉 dws 参考实现（已脱敏）
 plugins/example_account.py 最小业务插件示例
 main.py                 按配置动态装配，新增实现不改入口
-tests/test_core.py      内核回归测试（7 项）
+tests/test_core.py      内核回归测试（17 项）
 PROMPT_TEMPLATE.md      ★ 给 agent 的二次开发提示词模板
 ```
 
@@ -48,6 +48,8 @@ Docker：`docker compose up -d --build`（`config.yaml` 与 `.env` 通过挂载�
 - 所有密码/密钥只走 `.env` 环境变量，绝不写 `config.yaml` 或提交仓库；
 - 先 `--dry-run` 预览，灰度通过再关预览；
 - 失败不盲批审批；账号已写成功但审批失败时记 `account_done`，下轮只补审批不重做动作；
+- 动作失败不自动同意审批——审批通过但账号没建等于静默丢单；
+- 失败工单按次数退避重试（2→5→15→30→60→120→240 分钟），重试期内不重跑整条链路；
 - 重名/查无此人一律转人工，绝不猜账号；
 - 运行期设置写 SQLite `settings` 表，不自动覆盖 `config.yaml`；
 - 全程序固定配置时区（默认 `+08:00`），不依赖宿主机时区。
