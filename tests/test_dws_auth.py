@@ -177,8 +177,11 @@ def _script() -> str:
 
 
 def test_console_exposes_dependency_panel():
-    """概览页必须有常驻依赖面板，不能只藏在顶栏按钮 + 抽屉里。"""
-    assert 'id="depsBodyPage"' in W.APP_HTML
+    """概览页不留常驻大面板：顶栏按钮 + 异常横幅 + 登录抽屉。"""
+    assert 'id="btnDeps"' in W.APP_HTML
+    assert 'id="depDrawer"' in W.APP_HTML
+    assert 'id="depsBody"' in W.APP_HTML
+    assert 'id="depsBodyPage"' not in W.APP_HTML
     assert "外部依赖登录态" in W.APP_HTML
 
 
@@ -190,11 +193,11 @@ def test_console_exposes_banner():
 
 
 def test_console_panels_share_one_renderer():
-    """抽屉/概览页/设置三处共用 renderDepsInto，避免逻辑漂移。"""
+    """抽屉/设置两处共用 renderDepsInto，概览页不留常驻面板。"""
     js = _script()
     assert "function renderDepsInto(" in js
     assert "renderDepsInto($('depsBody'))" in js
-    assert "renderDepsInto($('depsBodyPage'))" in js
+    assert "renderDepsInto($('depsBodyPage'))" not in js
     assert "renderDepsInto($('setDepsBody'))" in js
 
 

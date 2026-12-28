@@ -76,8 +76,6 @@ th{color:var(--muted);font-weight:500;white-space:nowrap}td{overflow-wrap:anywhe
 <div class="dep-banner" id="depBanner"><span id="depBannerText"></span>
 <button class="primary" id="btnDepLogin">立即登录</button><button id="btnDepMore">查看详情</button></div>
 <div class="cards" id="cards"></div>
-<section><h2>外部依赖登录态 <span class="sub">钉钉 CLI 等外部服务的授权状态 · 过期会中断自动处理</span></h2>
-<div id="depsBodyPage"></div></section>
 <section><h2>运行概览 <span class="sub" id="trendSub"></span></h2><div class="bar">
 <button data-tab="events" class="active">事件明细</button><button data-tab="logs">实时日志</button><button data-tab="queue">延迟队列</button>
 <span class="sp"></span><a class="btn" id="btnExport" href="/api/export.csv">导出 CSV</a></div>
@@ -148,7 +146,7 @@ async function refreshDeps(){
   btn.style.display='';
   btn.textContent=bad.length?'登录已过期 · 点击登录':(warn.length?'登录态需关注 · 点击查看':entries.map(([,v])=>v.state==='ok'?'登录正常':DEP_LABEL[v.state]||v.state).join(' / '));
   btn.className='badge clickable '+(bad.length?'dep-expired':(warn.length||entries.some(([,v])=>v.state!=='ok')?'dep-refreshing':'dep-ok'));
-  // 概览页常驻面板：状态签名变了才重绘，否则 30 秒轮询会刷掉登录中的设备码
+  // 抽屉与设置面板：状态签名变了才重绘，否则 30 秒轮询会刷掉登录中的设备码
   const sig=entries.map(([k,v])=>k+':'+v.state+':'+(v.expires_at||'')+':'+(v.message||'')).join('|');
   if(sig!==depsSig){depsSig=sig;renderDeps();}
   // 异常横幅置顶引导；一切正常时不打扰
@@ -162,7 +160,7 @@ async function refreshDeps(){
   if($('depDrawer').classList.contains('open'))renderDeps();
 }
 function renderDeps(){
-  renderDepsInto($('depsBody'));renderDepsInto($('depsBodyPage'));
+  renderDepsInto($('depsBody'));
   if($('setDepsBody'))renderDepsInto($('setDepsBody'));
 }
 function renderDepsInto(box){
