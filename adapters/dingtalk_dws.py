@@ -293,7 +293,10 @@ class DwsAuthProbe:
             base["message"] = "未检测到 dws 登录态，请在此登录" if base["state"] == "missing" else f"登录态检查失败: {msg[:200]}"
             return base
         data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
-        if not isinstance(data, dict):
+        # 格式/结构异常 ≠ 登录态过期：报 error 才不会误导运维去白折腾一次重新登录
+        known = {"token_valid", "authenticated", "success", "refresh_token_valid"}
+        if not isinstance(data, dict) or not (known & set(data)):
+            base["state"] = "error"
             base["message"] = "登录态返回格式异常，请在此重新登录"
             return base
         authed = bool(data.get("authenticated") or data.get("success"))

@@ -64,12 +64,20 @@ th{color:var(--muted);font-weight:500;white-space:nowrap}td{overflow-wrap:anywhe
 .dep-item h3{margin:0 0 6px;font-size:14px}.dep-item .msg{color:var(--muted);margin-bottom:8px}
 .dep-item .hint{color:var(--muted);font-size:12px}.dep-code{font:600 18px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.08em;color:var(--accent)}
 .dep-item a{word-break:break-all}
+.dep-banner{display:none;align-items:center;gap:12px;padding:11px 14px;border-radius:8px;
+  border:1px solid var(--err);background:var(--surface);color:var(--err)}
+.dep-banner.show{display:flex}.dep-banner.warn{border-color:var(--warn);color:var(--warn)}
+.dep-banner>span{flex:1;min-width:0}
 </style></head><body>
 <header><b>__APP_TITLE__ · 运维控制台</b><span class="sp"></span>
 <button class="badge clickable" id="btnDeps" title="外部依赖登录态">登录态检查中</button>
 <span class="badge" id="mode"></span><button id="btnSettings">设置</button><button id="btnLogout">退出</button></header>
 <main>
+<div class="dep-banner" id="depBanner"><span id="depBannerText"></span>
+<button class="primary" id="btnDepLogin">立即登录</button><button id="btnDepMore">查看详情</button></div>
 <div class="cards" id="cards"></div>
+<section><h2>外部依赖登录态 <span class="sub">钉钉 CLI 等外部服务的授权状态 · 过期会中断自动处理</span></h2>
+<div id="depsBodyPage"></div></section>
 <section><h2>运行概览 <span class="sub" id="trendSub"></span></h2><div class="bar">
 <button data-tab="events" class="active">事件明细</button><button data-tab="logs">实时日志</button><button data-tab="queue">延迟队列</button>
 <span class="sp"></span><a class="btn" id="btnExport" href="/api/export.csv">导出 CSV</a></div>
@@ -128,22 +136,37 @@ async function pollLogs(){
 function switchTab(t){tab=t;document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===t));
   ['Events','Logs','Queue'].forEach(x=>$('tab'+x).style.display=(x.toLowerCase()===t?'':'none'));
   if(t==='logs'){pollLogs();logTimer=setInterval(pollLogs,2000);}else clearInterval(logTimer);}
-let deps={},loginPoll=null;
+let deps={},loginPoll=null,depsSig='';
 const DEP_LABEL={ok:'正常',refreshing:'待续期',expired:'已过期',missing:'未登录',error:'异常'};
 async function refreshDeps(){
   const d=await api('/api/dependencies');deps=d.items||{};
   const entries=Object.entries(deps);
   const bad=entries.filter(([,v])=>['expired','missing'].includes(v.state));
-  const warn=entries.filter(([,v])=>v.state==='error');
-  const btn=$('btnDeps');
-  if(!entries.length){btn.style.display='none';return;}
+  const warn=entries.filter(([,v])=>['error','refreshing'].includes(v.state));
+  const btn=$('btnDeps'),bn=$('depBanner'),tx=$('depBannerText');
+  if(!entries.length){btn.style.display='none';bn.classList.remove('show');return;}
   btn.style.display='';
-  btn.textContent=bad.length?'登录已过期 · 点击登录':(warn.length?'依赖异常 · 点击查看':entries.map(([,v])=>v.state==='ok'?'登录正常':DEP_LABEL[v.state]||v.state).join(' / '));
+  btn.textContent=bad.length?'登录已过期 · 点击登录':(warn.length?'登录态需关注 · 点击查看':entries.map(([,v])=>v.state==='ok'?'登录正常':DEP_LABEL[v.state]||v.state).join(' / '));
   btn.className='badge clickable '+(bad.length?'dep-expired':(warn.length||entries.some(([,v])=>v.state!=='ok')?'dep-refreshing':'dep-ok'));
+  // 概览页常驻面板：状态签名变了才重绘，否则 30 秒轮询会刷掉登录中的设备码
+  const sig=entries.map(([k,v])=>k+':'+v.state+':'+(v.expires_at||'')+':'+(v.message||'')).join('|');
+  if(sig!==depsSig){depsSig=sig;renderDeps();}
+  // 异常横幅置顶引导；一切正常时不打扰
+  if(bad.length){
+    bn.className='dep-banner show';
+    tx.innerHTML='<b>'+esc(bad.map(([,v])=>v.label||'').join('、'))+'</b> 登录态已失效：账号开通/停用与审批会全部停摆，请立即重新授权。';
+  }else if(warn.length){
+    bn.className='dep-banner show warn';
+    tx.innerHTML='<b>'+esc(warn.map(([,v])=>v.label||'').join('、'))+'</b> 登录态需要关注：'+esc(deps[warn[0][0]].message||'请检查授权状态');
+  }else bn.classList.remove('show');
   if($('depDrawer').classList.contains('open'))renderDeps();
 }
 function renderDeps(){
-  $('depsBody').innerHTML=Object.entries(deps).map(([name,d])=>{
+  renderDepsInto($('depsBody'));renderDepsInto($('depsBodyPage'));
+  if($('setDepsBody'))renderDepsInto($('setDepsBody'));
+}
+function renderDepsInto(box){
+  box.innerHTML=Object.entries(deps).map(([name,d])=>{
     const st=DEP_LABEL[d.state]||esc(d.state||'未知');
     const cls=d.state==='ok'||d.state==='refreshing'?'ok':(d.state==='expired'||d.state==='missing'?'failed':'waiting');
     const expired=['expired','missing'].includes(d.state);
@@ -153,15 +176,16 @@ function renderDeps(){
       ${d.user?`<div class="hint">账号：${esc(d.user)}${d.org?' · '+esc(d.org):''}${d.expires_at?' · 到期 '+esc(d.expires_at):''}</div>`:''}
       ${d.login_hint?`<div class="hint" style="margin-top:6px">${esc(d.login_hint)}</div>`:''}
       <div class="bar" style="margin-top:10px"><button class="primary btn-login" data-dep="${esc(name)}">${expired?'在此登录':'重新授权'}</button></div>
-      <div class="login-box" id="loginBox_${esc(name)}" style="display:none"></div>
+      <div class="login-box" data-dep="${esc(name)}" style="display:none"></div>
     </div>`;
   }).join('')||'<div class="hint">当前没有配置外部依赖探测。</div>';
-  document.querySelectorAll('.btn-login').forEach(b=>b.onclick=()=>startDepLogin(b.dataset.dep));
+  box.querySelectorAll('.btn-login').forEach(b=>b.onclick=()=>startDepLogin(b.dataset.dep));
 }
 async function startDepLogin(name){
-  const box=$('loginBox_'+name);box.style.display='block';box.innerHTML='<div class="hint">正在申请登录授权…</div>';
+  const boxes=document.querySelectorAll('.login-box[data-dep="'+name+'"]');
+  boxes.forEach(b=>{b.style.display='block';b.innerHTML='<div class="hint">正在申请登录授权…</div>';});
   const r=await api('/api/dependencies/'+encodeURIComponent(name)+'/login',{method:'POST'});
-  if(!r.ok){box.innerHTML='<div class="badge failed">'+esc(r.message||'发起登录失败')+'</div>';return;}
+  if(!r.ok){boxes.forEach(b=>b.innerHTML='<div class="badge failed">'+esc(r.message||'发起登录失败')+'</div>');return;}
   showLoginSession(name,r);
   clearInterval(loginPoll);loginPoll=setInterval(async()=>{
     const s=await api('/api/dependencies/'+encodeURIComponent(name)+'/login');
@@ -170,20 +194,27 @@ async function startDepLogin(name){
   },2000);
 }
 function showLoginSession(name,s){
-  const box=$('loginBox_'+name);if(!box)return;
-  box.style.display='block';
+  const boxes=document.querySelectorAll('.login-box[data-dep="'+name+'"]');
+  if(!boxes.length)return;
   let h='<div class="hint">'+esc(s.message||'')+'</div>';
   if(s.user_code)h+='<div style="margin-top:8px">设备码：<span class="dep-code">'+esc(s.user_code)+'</span></div>';
   if(s.verification_url)h+='<div style="margin-top:6px"><a href="'+esc(s.verification_url)+'" target="_blank" rel="noopener">打开验证页 ↗</a></div>';
-  box.innerHTML=h;
+  boxes.forEach(b=>{b.style.display='block';b.innerHTML=h;});
 }
 $('btnDeps').onclick=async()=>{await refreshDeps();$('depDrawer').classList.add('open');};
+$('btnDepMore').onclick=async()=>{await refreshDeps();$('depDrawer').classList.add('open');};
+$('btnDepLogin').onclick=async()=>{
+  $('depDrawer').classList.add('open');
+  await refreshDeps();
+  const bad=Object.entries(deps).filter(([,v])=>['expired','missing'].includes(v.state));
+  if(bad.length)startDepLogin(bad[0][0]);
+};
 $('depDrawer').onclick=e=>{if(e.target===$('depDrawer'))$('depDrawer').classList.remove('open');};
 let spec=[];
 async function openSettings(){
   const d=await api('/api/settings');spec=d.spec||[];
   const groups={};spec.forEach(s=>(groups[s.group||'通用']??=[]).push(s));
-  $('settingsBody').innerHTML=Object.entries(groups).map(([g,list])=>`<div class="group">${esc(g)}</div>`+list.map(s=>{
+  $('settingsBody').innerHTML='<div class="group">外部依赖登录态</div><div id="setDepsBody"></div>'+Object.entries(groups).map(([g,list])=>`<div class="group">${esc(g)}</div>`+list.map(s=>{
     const val=d.saved[s.key]??d.values[s.key]??'';
     let ctl;
     if(s.type==='bool')ctl=`<select data-key="${esc(s.key)}" data-type="bool"><option value="true"${String(val)==='true'?' selected':''}>开</option><option value="false"${String(val)!=='true'?' selected':''}>关</option></select>`;
@@ -192,6 +223,7 @@ async function openSettings(){
     else ctl=`<input data-key="${esc(s.key)}" data-type="${esc(s.type||'str')}" value="${esc(val)}">`;
     return `<div class="field"><label>${esc(s.label||s.key)}</label>${ctl}${s.help?`<div class="hint">${esc(s.help)}</div>`:''}</div>`;
   }).join('')).join('');
+  renderDeps();
   $('drawer').classList.add('open');
 }
 $('drawer').onclick=e=>{if(e.target===$('drawer'))$('drawer').classList.remove('open');};
