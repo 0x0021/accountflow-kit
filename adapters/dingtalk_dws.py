@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -250,3 +252,140 @@ def build(cfg: Any) -> tuple[Any, Any, Any, dict[str, Any]]:
         timeout=int(cfg.get("app.request_timeout", 20)) * 3,
     )
     return DingTalkWorkSource(dws), DingTalkApprovalSink(dws), DingTalkNotifier(dws), {"dws": dws}
+
+
+class DwsAuthProbe:
+    """dws 登录态探测与设备流登录引导，供 Web 控制台展示。
+
+    登录态文件由 dws CLI 维护（容器内挂载登录态目录）；这里只调用
+    ``auth status`` 与 ``auth login --device``，不接触任何 token 或凭据。
+    """
+
+    name = "dws"
+    label = "钉钉 CLI 登录态"
+    LOGIN_TIMEOUT = 600
+
+    def __init__(self, binary: str = "dws", timeout: int = 60) -> None:
+        self.binary = binary
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._started = 0.0
+        self._session: dict[str, Any] = {"state": "idle", "message": ""}
+
+    def _client(self, cfg: Any) -> DwsClient:
+        return DwsClient(
+            binary=str(cfg.get("adapter.dws_bin", self.binary)),
+            timeout=int(cfg.get("app.request_timeout", 20)) * 3,
+        )
+
+    def status(self, cfg: Any) -> dict[str, Any]:
+        base = {
+            "ok": False, "state": "expired", "message": "",
+            "expires_at": "", "user": "", "org": "",
+            "login_hint": "点击「在此登录」获取设备码，用钉钉打开验证页完成授权；登录态自动写回挂载目录。",
+        }
+        try:
+            payload = self._client(cfg).run(["auth", "status"])
+        except (DwsError, FileNotFoundError) as exc:
+            msg = str(exc)
+            base["state"] = "missing" if "找不到 dws" in msg else "error"
+            base["message"] = "未检测到 dws 登录态，请在此登录" if base["state"] == "missing" else f"登录态检查失败: {msg[:200]}"
+            return base
+        data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
+        if not isinstance(data, dict):
+            base["message"] = "登录态返回格式异常，请在此重新登录"
+            return base
+        authed = bool(data.get("authenticated") or data.get("success"))
+        token_valid = bool(data.get("token_valid"))
+        refresh_valid = bool(data.get("refresh_token_valid", True))
+        base["expires_at"] = str(data.get("expires_at") or "")
+        base["user"] = str(data.get("user_name") or "")
+        base["org"] = str(data.get("corp_name") or "")
+        if token_valid:
+            base.update(ok=True, state="ok", message="登录态正常")
+        elif authed and refresh_valid:
+            base.update(ok=True, state="refreshing", message="访问令牌待自动续期")
+        else:
+            base["message"] = "钉钉登录态已过期，请在此重新登录以恢复自动处理"
+        return base
+
+    def start_login(self, cfg: Any) -> dict[str, Any]:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return {"ok": True, **self._session}
+            binary = str(cfg.get("adapter.dws_bin", self.binary))
+            cmd = [binary, "auth", "login", "--device", "-f", "json", "-y"]
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace",
+                )
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "state": "failed", "message": f"无法启动登录: {exc}"}
+            self._proc = proc
+            self._started = time.monotonic()
+            self._session = {
+                "state": "pending", "message": "正在申请设备码…",
+                "user_code": "", "verification_url": "",
+            }
+            threading.Thread(target=self._watch, args=(proc,), daemon=True).start()
+            return {"ok": True, **self._session}
+
+    def login_result(self, cfg: Any) -> dict[str, Any]:
+        with self._lock:
+            proc = self._proc
+            if proc is not None and proc.poll() is None:
+                if time.monotonic() - self._started > self.LOGIN_TIMEOUT:
+                    proc.terminate()
+                    self._session = {"state": "failed", "message": "登录超时，请重新发起"}
+            return dict(self._session)
+
+    def _watch(self, proc: subprocess.Popen[str]) -> None:
+        self._pump(proc)
+        try:
+            rc = proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            rc = -1
+        with self._lock:
+            if rc == 0:
+                self._session = {"state": "ok", "message": "登录成功，登录态已更新，下一轮自动恢复"}
+            elif self._session.get("state") == "pending":
+                self._session = {"state": "failed", "message": "登录未完成，请重新发起"}
+            self._proc = None
+
+    def _pump(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stdout is not None
+        for line in iter(proc.stdout.readline, ""):
+            line = line.strip()
+            if not line:
+                continue
+            code, url = "", ""
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    flat = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+                    code = str(flat.get("user_code") or flat.get("userCode") or flat.get("code") or "")
+                    url = str(flat.get("verification_url") or flat.get("verification_uri")
+                              or flat.get("verificationUri") or flat.get("url") or "")
+            except (ValueError, TypeError):
+                pass
+            if not url:
+                m = re.search(r"https?://[^\s\"'<>)]+", line)
+                if m:
+                    url = m.group(0).rstrip(".,;")
+            if not code:
+                m = re.search(r"(?:user[_\s-]?code|设备码|验证码)[^\w]{0,8}([A-Za-z0-9-]{4,24})", line, re.I)
+                if m:
+                    code = m.group(1)
+            if code or url:
+                with self._lock:
+                    self._session.update(
+                        state="pending", message="请在钉钉打开验证页并确认授权",
+                        user_code=code or self._session.get("user_code", ""),
+                        verification_url=url or self._session.get("verification_url", ""),
+                    )
+            log.info("dws 登录引导输出: %s", line[:200])
+
+
+DEPENDENCY_PROBES: dict[str, Any] = {"dws": DwsAuthProbe()}

@@ -98,7 +98,9 @@ def main() -> int:
         store = StateStore(cfg.state_db(), cfg)
         try:
             spec = [s for h in registry.handlers(include_disabled=True) for s in h.settings_spec()]
-            WebServer(cfg, store, settings_spec=spec).serve_forever()
+            amod = importlib.import_module(f"adapters.{cfg.get('adapter.kind', '')}")
+            probes = dict(getattr(amod, "DEPENDENCY_PROBES", {}) or {})
+            WebServer(cfg, store, settings_spec=spec, probes=probes).serve_forever()
         finally:
             store.close()
         return 0

@@ -125,6 +125,26 @@ class Notifier(Protocol):
     def send(self, outcome: Outcome, cfg: Any) -> bool: ...
 
 
+@runtime_checkable
+class DependencyProbe(Protocol):
+    """外部依赖登录态探测与登录引导（如 OA CLI 认证）。
+
+    status()     返回 {ok, state, message, expires_at, user, org, login_hint}
+                 state 取值：ok / refreshing / expired / missing / error
+    start_login() 发起设备流等授权，返回 {ok, user_code, verification_url, message}
+    login_result() 查询授权进度，返回 {state: idle|pending|ok|failed, message}
+    """
+
+    name: str
+    label: str = ""
+
+    def status(self, cfg: Any) -> dict[str, Any]: ...
+
+    def start_login(self, cfg: Any) -> dict[str, Any]: ...
+
+    def login_result(self, cfg: Any) -> dict[str, Any]: ...
+
+
 @dataclass
 class HandlerContext:
     """插件共享上下文。外部系统客户端通过 services 注入，插件之间不互相依赖。"""

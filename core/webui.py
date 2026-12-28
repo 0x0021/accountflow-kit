@@ -6,6 +6,8 @@
   GET  /api/health               健康检查（免登录）
   GET  /api/events /api/stats /api/trend /api/breakdown
   GET  /api/processed /api/queue /api/status
+  GET  /api/dependencies         外部依赖登录态（由适配器注入 probe）
+  GET/POST /api/dependencies/<name>/login  查询/发起登录引导
   GET  /api/logs                 按字节 offset + inode 增量读日志
   GET  /api/export.csv           按筛选导出 CSV（带 BOM）
   GET/POST /api/settings         运行期设置（存 SQLite，不改 config.yaml）
@@ -139,9 +141,11 @@ class WebServer:
         self, cfg: Config, store: StateStore, *,
         settings_spec: list[dict[str, Any]] | None = None,
         log_file: Path | None = None,
+        probes: dict[str, Any] | None = None,
     ) -> None:
         self.cfg = cfg
         self.store = store
+        self.probes = dict(probes or {})
         self.auth = Auth(
             str(cfg.get("web.username", "admin")),
             str(cfg.get("web.password", "") or ""),
@@ -223,6 +227,16 @@ class WebServer:
                 elif path == "/api/settings/reset":
                     server.store.reset_settings()
                     self._json({"ok": True})
+                elif path.startswith("/api/dependencies/") and path.endswith("/login"):
+                    name = path.strip("/").split("/")[2]
+                    probe = server.probes.get(name)
+                    if probe is None:
+                        self._json({"ok": False, "error": "unknown dependency"}, 404)
+                    else:
+                        try:
+                            self._json(probe.start_login(server.cfg))
+                        except Exception as exc:  # noqa: BLE001
+                            self._json({"ok": False, "message": str(exc)}, 500)
                 elif path == "/api/settings":
                     clean, err = coerce_settings(self._body(), server.settings_spec)
                     if err:
@@ -272,6 +286,25 @@ class WebServer:
                                 "dry_run": bool(server.cfg.dry_run),
                                 "plugins": server.cfg.plugins,
                                 "settings_count": len(server.store.get_settings())})
+                elif path == "/api/dependencies":
+                    items: dict[str, Any] = {}
+                    for name, probe in server.probes.items():
+                        try:
+                            items[name] = probe.status(server.cfg)
+                        except Exception as exc:  # noqa: BLE001
+                            items[name] = {"ok": False, "state": "error",
+                                           "message": f"状态检查失败: {exc}"}
+                    self._json({"ok": True, "items": items})
+                elif path.startswith("/api/dependencies/") and path.endswith("/login"):
+                    name = path.strip("/").split("/")[2]
+                    probe = server.probes.get(name)
+                    if probe is None:
+                        self._json({"ok": False, "error": "unknown dependency"}, 404)
+                    else:
+                        try:
+                            self._json(probe.login_result(server.cfg))
+                        except Exception as exc:  # noqa: BLE001
+                            self._json({"ok": False, "state": "error", "message": str(exc)})
                 elif path == "/api/logs":
                     levels = set(x.upper() for x in q.get("levels", "").split(",") if x)
                     self._json(read_logs(

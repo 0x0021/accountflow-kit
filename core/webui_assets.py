@@ -57,8 +57,16 @@ th{color:var(--muted);font-weight:500;white-space:nowrap}td{overflow-wrap:anywhe
 .field{margin:12px 0}.field label{display:block;margin-bottom:4px;color:var(--muted);font-size:12px}.field .hint{color:var(--muted);font-size:11px;margin-top:3px}
 .field input,.field select,.field textarea{width:100%}.group{margin:18px 0 8px;font-weight:650;color:var(--accent);font-size:12px}
 .tabs{display:flex;gap:6px}.tabs button.active{border-color:var(--accent);color:var(--accent)}
+.badge.clickable{cursor:pointer;border:1px solid transparent}.badge.clickable:hover{border-color:var(--accent)}
+.badge.dep-ok{color:var(--ok);background:transparent}.badge.dep-expired{color:var(--err);background:transparent}
+.badge.dep-refreshing{color:var(--warn);background:transparent}
+.dep-item{padding:14px;border:1px solid var(--border);border-radius:8px;margin-bottom:12px;background:var(--bg)}
+.dep-item h3{margin:0 0 6px;font-size:14px}.dep-item .msg{color:var(--muted);margin-bottom:8px}
+.dep-item .hint{color:var(--muted);font-size:12px}.dep-code{font:600 18px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.08em;color:var(--accent)}
+.dep-item a{word-break:break-all}
 </style></head><body>
 <header><b>__APP_TITLE__ · 运维控制台</b><span class="sp"></span>
+<button class="badge clickable" id="btnDeps" title="外部依赖登录态">登录态检查中</button>
 <span class="badge" id="mode"></span><button id="btnSettings">设置</button><button id="btnLogout">退出</button></header>
 <main>
 <div class="cards" id="cards"></div>
@@ -79,6 +87,8 @@ th{color:var(--muted);font-weight:500;white-space:nowrap}td{overflow-wrap:anywhe
 </section></main>
 <div class="drawer" id="drawer"><div class="panel"><h2>运行期设置 <span class="sub">存 SQLite，不改 config.yaml</span></h2>
 <div id="settingsBody"></div><div class="bar" style="margin-top:18px"><button class="primary" id="btnSaveSettings">保存</button><button id="btnResetSettings">恢复默认</button></div></div></div>
+<div class="drawer" id="depDrawer"><div class="panel"><h2>外部依赖登录态 <span class="sub">过期时在此完成授权</span></h2>
+<div id="depsBody"></div></div></div>
 <script>
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const api=(u,o)=>fetch(u,o).then(r=>{if(r.status===401)location.href='/login';return r.json()});
@@ -118,6 +128,57 @@ async function pollLogs(){
 function switchTab(t){tab=t;document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===t));
   ['Events','Logs','Queue'].forEach(x=>$('tab'+x).style.display=(x.toLowerCase()===t?'':'none'));
   if(t==='logs'){pollLogs();logTimer=setInterval(pollLogs,2000);}else clearInterval(logTimer);}
+let deps={},loginPoll=null;
+const DEP_LABEL={ok:'正常',refreshing:'待续期',expired:'已过期',missing:'未登录',error:'异常'};
+async function refreshDeps(){
+  const d=await api('/api/dependencies');deps=d.items||{};
+  const entries=Object.entries(deps);
+  const bad=entries.filter(([,v])=>['expired','missing'].includes(v.state));
+  const warn=entries.filter(([,v])=>v.state==='error');
+  const btn=$('btnDeps');
+  if(!entries.length){btn.style.display='none';return;}
+  btn.style.display='';
+  btn.textContent=bad.length?'登录已过期 · 点击登录':(warn.length?'依赖异常 · 点击查看':entries.map(([,v])=>v.state==='ok'?'登录正常':DEP_LABEL[v.state]||v.state).join(' / '));
+  btn.className='badge clickable '+(bad.length?'dep-expired':(warn.length||entries.some(([,v])=>v.state!=='ok')?'dep-refreshing':'dep-ok'));
+  if($('depDrawer').classList.contains('open'))renderDeps();
+}
+function renderDeps(){
+  $('depsBody').innerHTML=Object.entries(deps).map(([name,d])=>{
+    const st=DEP_LABEL[d.state]||esc(d.state||'未知');
+    const cls=d.state==='ok'||d.state==='refreshing'?'ok':(d.state==='expired'||d.state==='missing'?'failed':'waiting');
+    const expired=['expired','missing'].includes(d.state);
+    return `<div class="dep-item" data-dep="${esc(name)}">
+      <h3>${esc(d.label||name)} <span class="badge ${cls}">${st}</span></h3>
+      <div class="msg">${esc(d.message||'')}</div>
+      ${d.user?`<div class="hint">账号：${esc(d.user)}${d.org?' · '+esc(d.org):''}${d.expires_at?' · 到期 '+esc(d.expires_at):''}</div>`:''}
+      ${d.login_hint?`<div class="hint" style="margin-top:6px">${esc(d.login_hint)}</div>`:''}
+      <div class="bar" style="margin-top:10px"><button class="primary btn-login" data-dep="${esc(name)}">${expired?'在此登录':'重新授权'}</button></div>
+      <div class="login-box" id="loginBox_${esc(name)}" style="display:none"></div>
+    </div>`;
+  }).join('')||'<div class="hint">当前没有配置外部依赖探测。</div>';
+  document.querySelectorAll('.btn-login').forEach(b=>b.onclick=()=>startDepLogin(b.dataset.dep));
+}
+async function startDepLogin(name){
+  const box=$('loginBox_'+name);box.style.display='block';box.innerHTML='<div class="hint">正在申请登录授权…</div>';
+  const r=await api('/api/dependencies/'+encodeURIComponent(name)+'/login',{method:'POST'});
+  if(!r.ok){box.innerHTML='<div class="badge failed">'+esc(r.message||'发起登录失败')+'</div>';return;}
+  showLoginSession(name,r);
+  clearInterval(loginPoll);loginPoll=setInterval(async()=>{
+    const s=await api('/api/dependencies/'+encodeURIComponent(name)+'/login');
+    showLoginSession(name,s);
+    if(s.state==='ok'||s.state==='failed'){clearInterval(loginPoll);refreshDeps();}
+  },2000);
+}
+function showLoginSession(name,s){
+  const box=$('loginBox_'+name);if(!box)return;
+  box.style.display='block';
+  let h='<div class="hint">'+esc(s.message||'')+'</div>';
+  if(s.user_code)h+='<div style="margin-top:8px">设备码：<span class="dep-code">'+esc(s.user_code)+'</span></div>';
+  if(s.verification_url)h+='<div style="margin-top:6px"><a href="'+esc(s.verification_url)+'" target="_blank" rel="noopener">打开验证页 ↗</a></div>';
+  box.innerHTML=h;
+}
+$('btnDeps').onclick=async()=>{await refreshDeps();$('depDrawer').classList.add('open');};
+$('depDrawer').onclick=e=>{if(e.target===$('depDrawer'))$('depDrawer').classList.remove('open');};
 let spec=[];
 async function openSettings(){
   const d=await api('/api/settings');spec=d.spec||[];
@@ -144,5 +205,5 @@ $('btnSaveSettings').onclick=async()=>{const body={};document.querySelectorAll('
   const r=await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   alert(r.ok?'已保存，下一轮生效':r.error);if(r.ok)$('drawer').classList.remove('open');};
 $('btnResetSettings').onclick=async()=>{await api('/api/settings/reset',{method:'POST'});location.reload();};
-fillFilters();refresh();setInterval(refresh,10000);
+fillFilters();refresh();refreshDeps();setInterval(refresh,10000);setInterval(refreshDeps,30000);
 </script></body></html>"""

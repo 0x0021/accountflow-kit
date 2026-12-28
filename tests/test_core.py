@@ -219,3 +219,47 @@ def test_web_health():
             httpd.shutdown()
             httpd.server_close()
             store.close()
+
+
+def test_web_dependency_status_and_login_guide(tmp_path):
+    import json
+    import threading
+    from http.server import ThreadingHTTPServer
+    from urllib.request import Request, urlopen
+
+    class FakeProbe:
+        name = "fake"
+        label = "测试依赖"
+
+        def status(self, cfg):
+            return {"ok": False, "state": "expired", "message": "登录态已过期",
+                    "login_hint": "在此登录"}
+
+        def start_login(self, cfg):
+            return {"ok": True, "state": "pending", "user_code": "ABCD-1234",
+                    "verification_url": "https://example.com/verify"}
+
+        def login_result(self, cfg):
+            return {"state": "ok", "message": "登录成功"}
+
+    cfg = Config({"web": {"host": "127.0.0.1", "port": 0, "auth_enabled": False}}, "/tmp/cfg.yaml")
+    with tempfile.TemporaryDirectory() as d:
+        store = StateStore(Path(d) / "state.sqlite3", cfg)
+        srv = WebServer(cfg, store, probes={"fake": FakeProbe()}).handler_class()
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{httpd.server_port}"
+        try:
+            with urlopen(base + "/api/dependencies") as resp:
+                body = json.loads(resp.read())
+                assert body["items"]["fake"]["state"] == "expired"
+            req = Request(base + "/api/dependencies/fake/login", method="POST")
+            with urlopen(req) as resp:
+                body = json.loads(resp.read())
+                assert body["user_code"] == "ABCD-1234"
+            with urlopen(base + "/api/dependencies/fake/login") as resp:
+                assert json.loads(resp.read())["state"] == "ok"
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            store.close()
