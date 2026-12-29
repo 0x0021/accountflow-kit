@@ -37,6 +37,11 @@ WATCH_RESULTS = ("failed", "waiting")
 TERMINAL_RESULTS = frozenset({"ok", "skipped", "account_done"})
 TERMINAL_PROCESSED = frozenset({"done", "skipped", "account_done"})
 
+# 「待人工 failed」动态过期口径：退避结束后超过 24 小时仍无活动，或总龄超过 7 天，
+# 说明工单已不再重试，不再计入待人工（只影响视图统计，不动 processed 账本）。
+FAILED_STALE_AFTER_DUE_HOURS = 24
+FAILED_MAX_AGE_DAYS = 7
+
 
 def watch_key(ev: dict[str, Any]) -> str:
     """稳定视图键：同工单 + 同动作组共用，人工闭环后不再出现。"""
@@ -45,6 +50,15 @@ def watch_key(ev: dict[str, Any]) -> str:
         thread = "n:" + str(ev.get("applicant") or ev.get("username") or ev.get("id") or "")
     group = str(ev.get("action") or "").split("+")[0].split("_")[0]
     return f"{thread}|{group}"
+
+
+def _parse_ts(raw: Any) -> datetime | None:
+    """解析账本时间戳（兼容带/不带时区的 ISO 字符串）。"""
+    try:
+        dt = datetime.fromisoformat(str(raw or ""))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=now_local().tzinfo)
 
 
 def _dumps(obj: Any) -> str:
@@ -247,10 +261,40 @@ class StateStore:
         log.info("失败退避 %s: 第 %s 次，%s 分钟后再试", instance_id, attempt, minutes)
 
     def processed_stats(self) -> dict[str, Any]:
+        """工单状态分布；failed 只统计仍待人工的活跃条目。
+
+        已在「需要关注」里人工闭环，或退避到期后超过 24 小时无活动、
+        总龄超过 7 天的失败，均不计入待人工（视图过滤，不改账本）。
+        """
         rows = self.conn.execute(
             "SELECT status, COUNT(*) AS n FROM processed GROUP BY status"
         ).fetchall()
-        return {r["status"]: r["n"] for r in rows}
+        out = {r["status"]: r["n"] for r in rows}
+        if not out.get("failed"):
+            return out
+        dismissed = {
+            str(r[0] or "").split("|", 1)[0]
+            for r in self.conn.execute("SELECT key FROM watch_dismissed")
+        }
+        now = now_local()
+        active = 0
+        for row in self.conn.execute(
+            "SELECT instance_id, updated_at, next_retry_at FROM processed "
+            "WHERE status='failed'"
+        ):
+            if str(row["instance_id"] or "") in dismissed:
+                continue
+            updated = _parse_ts(row["updated_at"])
+            due = _parse_ts(row["next_retry_at"]) or updated
+            if (updated and (now - updated) > timedelta(days=FAILED_MAX_AGE_DAYS)
+                    or due and (now - due) > timedelta(hours=FAILED_STALE_AFTER_DUE_HOURS)):
+                continue
+            active += 1
+        if active:
+            out["failed"] = active
+        else:
+            out.pop("failed", None)
+        return out
 
     # ---------- 通用延迟队列 ----------
     def enqueue_delay(

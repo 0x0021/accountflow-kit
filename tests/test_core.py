@@ -488,3 +488,34 @@ def test_watch_items_and_manual_dismiss(tmp_path):
     store.restore_watch(key)
     assert len(store.watch_items()) == 1 and store.dismissed_watch() == []
     store.close()
+
+
+def test_processed_stats_excludes_dismissed_and_stale_failed(tmp_path):
+    """待人工 failed 动态排除已闭环和退避到期后长期无活动的条目。"""
+    from datetime import timedelta
+
+    from core.timeutil import now_local
+
+    store = StateStore(tmp_path / "state.sqlite3")
+    now = now_local()
+    fmt = "%Y-%m-%d %H:%M:%S"
+    store.mark_failed("T-100", "活跃", attempt=1)
+    store.mark_failed("T-200", "已闭环", attempt=2)
+    store.dismiss_watch("T-200|acct", "已处理")
+    store.mark_failed("T-300", "退避到期过久", attempt=3)
+    store.mark_failed("T-400", "总龄超 7 天", attempt=1)
+    store.conn.execute(
+        "UPDATE processed SET updated_at=?, next_retry_at=? WHERE instance_id=?",
+        ((now - timedelta(hours=30)).strftime(fmt),
+         (now - timedelta(hours=26)).strftime(fmt), "T-300"),
+    )
+    store.conn.execute(
+        "UPDATE processed SET updated_at=?, next_retry_at=? WHERE instance_id=?",
+        ((now - timedelta(days=10)).strftime(fmt),
+         (now + timedelta(hours=1)).strftime(fmt), "T-400"),
+    )
+    store.conn.commit()
+
+    assert store.processed_stats() == {"failed": 1}
+    assert store.get_status("T-200") == "failed"  # 视图过滤不动账本
+    store.close()
