@@ -451,3 +451,40 @@ def test_merge_results_transient_not_in_detail(tmp_path):
     engine._merge_results(outcome, [hr], RunResult())
     assert outcome.detail == {"user": "alice"}
     assert outcome.transient["initial_password"] == "S3cret!"
+
+
+def test_watch_items_and_manual_dismiss(tmp_path):
+    """需要关注过滤已终结工单的过时中间态，人工闭环只改视图表、可恢复。"""
+    store = StateStore(tmp_path / "state.sqlite3")
+    rows = [
+        ("2026-12-29 09:11:23", "T-100", "张三", "acct_wait_org", "waiting"),
+        ("2026-12-29 09:15:51", "T-100", "张三", "acct_create", "ok"),
+        ("2026-12-29 10:00:00", "T-200", "李四", "acct_ambiguous", "failed"),
+        ("2026-12-29 08:00:00", "T-300", "王五", "acct_wait_org", "waiting"),
+    ]
+    for ts, iid, name, action, result in rows:
+        store.conn.execute(
+            "INSERT INTO events (ts,instance_id,applicant,action,result) VALUES (?,?,?,?,?)",
+            (ts, iid, name, action, result),
+        )
+    store.conn.execute(
+        "INSERT INTO processed (instance_id,status,created_at,updated_at) VALUES (?,?,?,?)",
+        ("T-300", "done", rows[0][0], rows[0][0]),
+    )
+    store.conn.commit()
+
+    items = store.watch_items()
+    assert [(i["instance_id"], i["action"]) for i in items] == [("T-200", "acct_ambiguous")]
+    key = items[0]["watch_key"]
+    assert key == "T-200|acct"
+
+    assert store.dismiss_watch(key, "李四 · 已人工核实")
+    assert not store.dismiss_watch("")
+    assert store.watch_items() == []
+    closed = store.dismissed_watch()
+    assert len(closed) == 1 and closed[0]["key"] == key
+    # 业务账本不被闭环动作改写
+    assert store.get_status("T-300") == "done"
+    store.restore_watch(key)
+    assert len(store.watch_items()) == 1 and store.dismissed_watch() == []
+    store.close()

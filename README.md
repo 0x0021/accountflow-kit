@@ -16,7 +16,7 @@ core/webui*.py          通用 Web 控制台（事件/统计/日志/设置/导�
 adapters/dingtalk_dws.py 钉钉 dws 参考实现（已脱敏）
 plugins/example_account.py 最小业务插件示例
 main.py                 按配置动态装配，新增实现不改入口
-tests/test_core.py      内核回归测试（17 项）
+tests/test_core.py      内核回归测试
 PROMPT_TEMPLATE.md      ★ 给 agent 的二次开发提示词模板
 ```
 
@@ -42,6 +42,9 @@ Docker：`docker compose up -d --build`（`config.yaml` 与 `.env` 通过挂载�
 3. 在 `config.yaml` 里填 `adapter.kind`、`plugins.enabled` 及自己的业务配置段。
 
 完整引导见 `PROMPT_TEMPLATE.md`——把里面的提示词填好占位符，直接交给 agent 即可。
+
+Web 控制台的「需要关注」只显示仍未终结的失败/等待事件，已终结工单自动过滤；
+人工处理完可点「闭环」，误点可在「已闭环」里恢复。闭环只写视图表，不改业务账本。
 
 ## 红线
 

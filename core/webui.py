@@ -4,7 +4,7 @@
   GET  /login /                  登录页 / 控制台
   POST /api/login /api/logout    会话
   GET  /api/health               健康检查（免登录）
-  GET  /api/events /api/stats /api/trend /api/breakdown
+  GET  /api/events /api/stats /api/trend /api/breakdown /api/watch
   GET  /api/processed /api/queue /api/status
   GET  /api/dependencies         外部依赖登录态（由适配器注入 probe）
   GET/POST /api/dependencies/<name>/login  查询/发起登录引导
@@ -224,6 +224,17 @@ class WebServer:
                     self._json({"ok": True}, headers={
                         "Set-Cookie": f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
                     })
+                elif path == "/api/watch/dismiss":
+                    body = self._body()
+                    ok = server.store.dismiss_watch(
+                        str(body.get("key") or ""), str(body.get("title") or "")
+                    )
+                    self._json({"ok": ok, "error": "" if ok else "无效的闭环条目"},
+                               200 if ok else 400)
+                elif path == "/api/watch/restore":
+                    body = self._body()
+                    server.store.restore_watch(str(body.get("key") or ""))
+                    self._json({"ok": True})
                 elif path == "/api/settings/reset":
                     server.store.reset_settings()
                     self._json({"ok": True})
@@ -269,6 +280,11 @@ class WebServer:
                         q=q.get("q", ""), limit=int(q.get("limit", 100)),
                         offset=int(q.get("offset", 0)),
                     ))
+                elif path == "/api/watch":
+                    limit = max(1, min(int(q.get("limit", 6)), 50))
+                    self._json({"ok": True,
+                                "items": server.store.watch_items(limit),
+                                "dismissed": server.store.dismissed_watch()})
                 elif path == "/api/stats":
                     self._json({"events": server.store.event_stats(q.get("start", "")),
                                 "processed": server.store.processed_stats()})

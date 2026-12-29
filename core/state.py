@@ -31,6 +31,21 @@ log = logging.getLogger(__name__)
 # 退避既压住接口消耗，又保留「条件变化后自动恢复」的能力。
 RETRY_BACKOFF_MINUTES = (2, 5, 15, 30, 60, 120, 240)
 
+# 「需要关注」通用视图：只列未终结的失败/等待事件，支持人工闭环与恢复。
+# 与 processed 业务账本彻底隔离，闭环只影响视图，不改工单状态、不触发外部动作。
+WATCH_RESULTS = ("failed", "waiting")
+TERMINAL_RESULTS = frozenset({"ok", "skipped", "account_done"})
+TERMINAL_PROCESSED = frozenset({"done", "skipped", "account_done"})
+
+
+def watch_key(ev: dict[str, Any]) -> str:
+    """稳定视图键：同工单 + 同动作组共用，人工闭环后不再出现。"""
+    thread = str(ev.get("instance_id") or "").strip()
+    if not thread:
+        thread = "n:" + str(ev.get("applicant") or ev.get("username") or ev.get("id") or "")
+    group = str(ev.get("action") or "").split("+")[0].split("_")[0]
+    return f"{thread}|{group}"
+
 
 def _dumps(obj: Any) -> str:
     if obj is None:
@@ -116,6 +131,11 @@ class StateStore:
                 detail      TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_delay_status ON delay_queue(status, task_type);
+            CREATE TABLE IF NOT EXISTS watch_dismissed (
+                key          TEXT PRIMARY KEY,
+                title        TEXT NOT NULL DEFAULT '',
+                dismissed_at TEXT NOT NULL
+            );
             """
         )
         self._migrate_processed()
@@ -386,6 +406,75 @@ class StateStore:
         sql = f"SELECT * FROM events {where} ORDER BY id DESC LIMIT ? OFFSET ?"
         params.extend([max(1, min(limit, 2000)), max(0, offset)])
         return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+    def watch_items(self, limit: int = 6) -> list[dict[str, Any]]:
+        """首页「需要关注」：仍未终结、也未被人工闭环的失败/等待事件。
+
+        过滤三类过时噪声：
+        1. 同工单在 processed 账本已终结（done / skipped / account_done）
+        2. 同工单在 delay_queue 已终结
+        3. 同视图键在此事件之后已有终态事件（如等待后已成功建号）
+        4. 人工点过「闭环」的键（另存 watch_dismissed，可恢复）
+        """
+        settled = {
+            str(r[0] or "") for r in self.conn.execute(
+                "SELECT instance_id FROM processed WHERE status IN (?, ?, ?)",
+                tuple(sorted(TERMINAL_PROCESSED)),
+            )
+        } | {
+            str(r[0] or "") for r in self.conn.execute(
+                "SELECT task_id FROM delay_queue WHERE status IN ('done', 'skipped')"
+            )
+        }
+        settled.discard("")
+        dismissed = {r[0] for r in self.conn.execute("SELECT key FROM watch_dismissed")}
+        out: list[dict[str, Any]] = []
+        terminal_by_key: dict[str, int] = {}
+        # query_events 按 id DESC：先遇到的终态必然晚于后面的中间态
+        for ev in self.query_events(limit=500):
+            key = watch_key(ev)
+            if ev.get("result") in TERMINAL_RESULTS:
+                terminal_by_key.setdefault(key, int(ev.get("id") or 0))
+                continue
+            if ev.get("result") not in WATCH_RESULTS or key in dismissed:
+                continue
+            if str(ev.get("instance_id") or "") in settled:
+                continue
+            if terminal_by_key.get(key, -1) > int(ev.get("id") or 0):
+                continue
+            ev["watch_key"] = key
+            ev["thread_key"] = str(ev.get("instance_id") or "") or key.split("|")[0]
+            out.append(ev)
+            if len(out) >= max(1, min(int(limit), 50)):
+                break
+        return out
+
+    def dismiss_watch(self, key: str, title: str = "") -> bool:
+        """人工闭环「需要关注」条目（只写视图表，不动 processed 账本）。"""
+        key = str(key or "").strip()
+        if not key or len(key) > 300:
+            return False
+        self.conn.execute(
+            "INSERT OR REPLACE INTO watch_dismissed (key, title, dismissed_at) VALUES (?, ?, ?)",
+            (key, str(title or "")[:300], now_local(self.cfg).strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        self.conn.commit()
+        return True
+
+    def restore_watch(self, key: str) -> None:
+        """恢复误闭环的条目。"""
+        self.conn.execute(
+            "DELETE FROM watch_dismissed WHERE key = ?", (str(key or "").strip(),)
+        )
+        self.conn.commit()
+
+    def dismissed_watch(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT key, title, dismissed_at FROM watch_dismissed "
+            "ORDER BY dismissed_at DESC LIMIT ?",
+            (max(1, min(int(limit), 100)),),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def event_stats(self, since: str = "") -> dict[str, Any]:
         where = "WHERE ts >= ?" if since else ""

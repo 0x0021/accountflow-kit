@@ -68,6 +68,18 @@ th{color:var(--muted);font-weight:500;white-space:nowrap}td{overflow-wrap:anywhe
   border:1px solid var(--err);background:var(--surface);color:var(--err)}
 .dep-banner.show{display:flex}.dep-banner.warn{border-color:var(--warn);color:var(--warn)}
 .dep-banner>span{flex:1;min-width:0}
+.watch-box{border:1px solid var(--border);border-radius:8px;margin-bottom:14px;padding:10px 14px}
+.watch-head{display:flex;align-items:center;gap:10px;margin-bottom:6px;font-size:12px}
+.watch-head .sub{color:var(--muted);font-weight:400}
+.watch{list-style:none;margin:0;padding:0}
+.watch li{display:flex;align-items:center;gap:8px;padding:5px 0;border-top:1px solid var(--border);font-size:12px;white-space:nowrap;overflow:hidden}
+.watch li:first-child{border-top:0}
+.watch .wt{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted);font-size:11px}
+.watch .wn{font-weight:600}
+.watch .wa{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
+.watch .wr{padding:1px 7px;border-radius:10px;font-size:11px;background:var(--surface-2);color:var(--muted)}
+.watch .wr.failed,.watch .wr.error{color:var(--err)}.watch .wr.waiting{color:var(--warn)}
+.watch button{padding:2px 8px;font-size:11px}
 </style></head><body>
 <header><b>__APP_TITLE__ · 运维控制台</b><span class="sp"></span>
 <button class="badge clickable" id="btnDeps" title="外部依赖登录态">登录态检查中</button>
@@ -76,7 +88,10 @@ th{color:var(--muted);font-weight:500;white-space:nowrap}td{overflow-wrap:anywhe
 <div class="dep-banner" id="depBanner"><span id="depBannerText"></span>
 <button class="primary" id="btnDepLogin">立即登录</button><button id="btnDepMore">查看详情</button></div>
 <div class="cards" id="cards"></div>
-<section><h2>运行概览 <span class="sub" id="trendSub"></span></h2><div class="bar">
+<section><h2>运行概览 <span class="sub" id="trendSub"></span></h2>
+<div class="watch-box"><div class="watch-head"><b>需要关注</b><span class="sub" id="watchHint">最近失败 / 等待中</span></div>
+<ul class="watch" id="watchList"></ul></div>
+<div class="bar">
 <button data-tab="events" class="active">事件明细</button><button data-tab="logs">实时日志</button><button data-tab="queue">延迟队列</button>
 <span class="sp"></span><a class="btn" id="btnExport" href="/api/export.csv">导出 CSV</a></div>
 <div id="tabEvents"><div class="bar">
@@ -104,6 +119,29 @@ function persist(){localStorage.setItem('accountflow_filters',JSON.stringify(fil
 function fillFilters(){$('fStart').value=filters.start||'';$('fEnd').value=filters.end||'';$('fResult').value=filters.result||'';$('fAction').value=filters.action||'';$('fQ').value=filters.q||'';}
 function readFilters(){filters.start=$('fStart').value;filters.end=$('fEnd').value;filters.result=$('fResult').value;filters.action=$('fAction').value.trim();filters.q=$('fQ').value.trim();persist();refresh();}
 function qs(o){return new URLSearchParams(Object.entries(o).filter(([,v])=>v!==''&&v!=null)).toString();}
+let watchView='active';
+async function watchAction(url,body){
+  const d=await api(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!d.ok){alert(d.error||'操作失败');return;}
+  await refreshWatch();
+}
+async function refreshWatch(){
+  const d=await api('/api/watch?limit=6'),items=d.items||[],closed=d.dismissed||[];
+  const hint=$('watchHint'),ul=$('watchList');
+  hint.innerHTML=watchView==='closed'
+    ?`已人工闭环 ${closed.length} 条 · <a href="#" id="watchBack">返回待处理</a>`
+    :`最近失败 / 等待中`+(closed.length?` · <a href="#" id="watchClosed">已闭环 ${closed.length}</a>`:'');
+  const back=$('watchBack'),cl=$('watchClosed');
+  if(back)back.onclick=e=>{e.preventDefault();watchView='active';refreshWatch();};
+  if(cl)cl.onclick=e=>{e.preventDefault();watchView='closed';refreshWatch();};
+  const list=watchView==='closed'?closed:items;
+  ul.innerHTML=list.length?list.map(r=>watchView==='closed'
+    ?`<li><span class="wt">${esc((r.dismissed_at||'').slice(5,16))}</span><span class="wn">已闭环</span><span class="wa" title="${esc(r.title||r.key)}">${esc(r.title||r.key)}</span><button data-restore="${esc(r.key)}">恢复</button></li>`
+    :`<li><span class="wt">${esc((r.ts||'').slice(5,16).replace('T',' '))}</span><span class="wn">${esc(r.applicant||r.username||'未命名')}</span><span class="wa" title="${esc(r.action+' · '+(r.message||''))}">${esc(r.action)} · ${esc(r.message||'—')}</span><span class="wr ${esc(r.result)}">${esc(r.result)}</span><button data-dismiss="${esc(r.watch_key)}" data-title="${esc((r.applicant||r.username||'未命名')+' · '+r.action)}">闭环</button></li>`
+  ).join(''):`<li style="color:var(--muted)">${watchView==='closed'?'暂无人工闭环条目':'当前无待处理的失败或等待事件'}</li>`;
+  ul.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=()=>watchAction('/api/watch/dismiss',{key:b.dataset.dismiss,title:b.dataset.title}));
+  ul.querySelectorAll('[data-restore]').forEach(b=>b.onclick=()=>watchAction('/api/watch/restore',{key:b.dataset.restore}));
+}
 async function refresh(){
   const st=await api('/api/status');$('mode').textContent=st.dry_run?'预览模式':'正式运行';
   const s=await api('/api/stats?'+qs({start:filters.start||'',end:filters.end?filters.end+' 23:59:59':''}));
@@ -111,6 +149,7 @@ async function refresh(){
     ['等待中',s.events.by_result?.waiting||0,'warn'],['工单完成',s.processed.done||0,''],['待补审批',s.processed.account_done||0,'']];
   $('cards').innerHTML=items.map(([k,v,c])=>`<div class="card"><div class="k">${k}</div><div class="v" style="color:var(--${c||'text'})">${v}</div></div>`).join('');
   const tr=await api('/api/trend?days=7');$('trendSub').textContent='近 7 天：'+tr.map(x=>`${x.day.slice(5)} ${x.n}`).join(' · ');
+  await refreshWatch();
   const ev=await api('/api/events?'+qs({...filters,limit:200}));
   $('tbody').innerHTML=ev.map(r=>`<tr><td class="mono">${esc(r.ts)}</td><td class="mono">${esc(r.instance_id)}</td><td>${esc(r.applicant)}</td>
     <td class="mono">${esc(r.username)}</td><td>${esc(r.action)}</td><td><span class="badge ${esc(r.result)}">${esc(r.result)}</span></td>
