@@ -269,6 +269,8 @@ class Engine:
                     setattr(outcome, attr, value)
             if h.detail:
                 outcome.detail.update(h.detail)
+            if h.transient:
+                outcome.transient.update(h.transient)
             if h.approve_result:
                 outcome.approve_result = h.approve_result
             run.actions.extend(h.actions)

@@ -45,6 +45,7 @@ class Outcome:
     error: str = ""
     approve_result: str = ""  # ok / failed / partial / skipped / preview / ""
     detail: dict[str, Any] = field(default_factory=dict)
+    transient: dict[str, Any] = field(default_factory=dict)  # 进程内传递，不落库
 
 
 @dataclass
@@ -79,6 +80,7 @@ class HandlerResult:
     mark_status: str | None = None
     approve_result: str | None = None   # 设为 "skipped" 表示本单无需自动同意审批
     approve_remark: str | None = None
+    transient: dict[str, Any] = field(default_factory=dict)  # 进程内传递（如初始密码），不落库
 
     @property
     def applied(self) -> bool:

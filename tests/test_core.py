@@ -435,3 +435,19 @@ def test_old_database_gets_backoff_columns(tmp_path):
     assert store.get_status("old-1") == "done"
     assert store.get_retry_count("old-1") == 0
     store.close()
+
+
+def test_merge_results_transient_not_in_detail(tmp_path):
+    """transient 供插件向通知层传递初始密码等敏感值，绝不进入落库的 detail。"""
+    from core.engine import RunResult
+
+    engine = Engine.__new__(Engine)  # _merge_results 不依赖实例状态
+    outcome = Outcome(instance_id="iid-transient")
+    hr = HandlerResult(
+        action="demo_create", result="ok", message="已开通",
+        detail={"user": "alice"},
+        transient={"initial_password": "S3cret!"},
+    )
+    engine._merge_results(outcome, [hr], RunResult())
+    assert outcome.detail == {"user": "alice"}
+    assert outcome.transient["initial_password"] == "S3cret!"
