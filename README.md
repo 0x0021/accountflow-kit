@@ -59,4 +59,6 @@ Web 控制台的「需要关注」只显示仍未终结的失败/等待事件，
 
 ## License
 
-MIT — 见 `LICENSE`。
+MIT + No Capture License (MITNC-1.1, `LicenseRef-MITNC-1.1`) — 见 `LICENSE`。
+
+保留 MIT 的正常使用、修改、分发和商用自由；保留全部文本与数据挖掘权利，不授权给触发第 2 条排除条件的 AI 公司（用公开第三方作品训练通用/基础模型，同时对该模型限制公众正当研究或搞 VIP 定向开放），其爬虫、训练、微调、蒸馏、评估与再分发均不在授权范围内，整改满 30 天可自动恢复。属于 source-available 许可，非 OSI 开源协议；GitHub 会显示为自定义许可。
