@@ -252,9 +252,11 @@ class Engine:
             return
         applied = [h for h in hrs if h.applied]
         primary = applied[0] if applied else hrs[0]
-        # 无实际写号动作时（如一个插件跳过 + 另一个等待条件），仍保留各插件 action，
-        # 避免整单 waiting 覆盖掉单个插件自身的 skipped / failed 语义。
-        chosen = applied or hrs
+        # 保留每个插件的 action/result，不能只取 applied：
+        # - 无实际写号动作时（如一个插件跳过 + 另一个等待条件），仍保留各插件 action，
+        #   避免整单 waiting 覆盖掉单个插件自身的 skipped / failed 语义；
+        # - 部分插件成功、部分失败时，失败原因不能被成功插件的文案覆盖。
+        chosen = [h for h in hrs if h.action] or hrs
         outcome.action = "+".join(dict.fromkeys(
             h.action for h in chosen if h.action
         )) or primary.action
@@ -266,7 +268,9 @@ class Engine:
             outcome.result = "preview"
         else:
             outcome.result = "ok"
-        outcome.message = "；".join(h.message for h in applied if h.message) or primary.message
+        outcome.message = "；".join(
+            h.message for h in chosen if h.message
+        ) or primary.message
         for h in hrs:
             for attr in ("username", "email", "group_name", "expire_date"):
                 value = getattr(h, attr)
@@ -352,13 +356,18 @@ class Engine:
         self._emit(o, result)
 
     def _emit(self, o: Outcome, result: RunResult, attempt: int = 1) -> None:
+        # 异常 / 跳过路径可能只写 o.error 不写 o.message，直接落事件会出现空白原因。
+        if not o.message and o.error:
+            o.message = o.error
         detail = dict(o.detail or {})
+        if o.error:
+            detail.setdefault("error", o.error)
         if o.approve_result:
             detail["approve_result"] = o.approve_result
-        # 失败退避重试会产生逐字相同的事件（同一句错误文案重复 N 遍），
-        # 控制台时间线会被刷屏；同实例同动作同文案只留首条，
-        # 重试次数在 processed 的 retry_count 里看。
-        if o.result != "failed" or not self.store.has_event(
+        # 重试 / 重复巡检会产生逐字相同的事件（同一句文案重复 N 遍），
+        # 控制台时间线会被刷屏；failed 与中间态 waiting 同实例同动作同文案
+        # 只留首条，重试次数在 processed 的 retry_count 里看。
+        if o.result not in ("failed", "waiting") or not self.store.has_event(
             o.instance_id, o.action, o.result, o.message
         ):
             self.store.record_event(

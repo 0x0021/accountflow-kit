@@ -540,3 +540,23 @@ def test_processed_stats_excludes_dismissed_and_stale_failed(tmp_path):
     assert store.processed_stats() == {"failed": 1}
     assert store.get_status("T-200") == "failed"  # 视图过滤不动账本
     store.close()
+
+
+def test_query_events_masks_secret_detail(tmp_path):
+    """事件查询视图不回显初始密码等凭据，库内审计原文保留。"""
+    import json
+
+    from core.state import StateStore
+
+    store = StateStore(tmp_path / "state.sqlite3")
+    detail = json.dumps({"employee": "张三", "initial_password": "Abc12345"}, ensure_ascii=False)
+    store.record_event("account_create", "ok", instance_id="I-1",
+                       applicant="张三", message="已创建", detail=detail)
+    out = store.query_events()
+    assert out and "Abc12345" not in (out[0]["detail"] or "")
+    assert json.loads(out[0]["detail"])["initial_password"] == "***"
+    raw = store.conn.execute(
+        "SELECT detail FROM events WHERE instance_id='I-1'"
+    ).fetchone()[0]
+    assert "Abc12345" in raw
+    store.close()

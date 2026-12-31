@@ -21,6 +21,40 @@ from .timeutil import now_local
 
 log = logging.getLogger(__name__)
 
+# 事件 detail 中不回显到控制台的敏感字段（DB 原样保留，仅供审计留痕）
+_SECRET_DETAIL_KEYS = frozenset({"initial_password", "password", "otp_secret", "pin_code"})
+
+
+def _mask_detail_secrets(raw: Any) -> Any:
+    """把事件 detail JSON 里的凭据类字段脱敏成 ***（只影响查询视图，不改库）。"""
+    if not raw:
+        return raw
+    try:
+        obj = json.loads(str(raw))
+    except (ValueError, TypeError):
+        return raw
+    if not isinstance(obj, (dict, list)):
+        return raw
+    changed = False
+
+    def scrub(node: Any) -> None:
+        nonlocal changed
+        if isinstance(node, dict):
+            for k, v in list(node.items()):
+                if k in _SECRET_DETAIL_KEYS and v:
+                    node[k] = "***"
+                    changed = True
+                elif isinstance(v, (dict, list)):
+                    scrub(v)
+        elif isinstance(node, list):
+            for v in node:
+                if isinstance(v, (dict, list)):
+                    scrub(v)
+
+    scrub(obj)
+    return json.dumps(obj, ensure_ascii=False) if changed else raw
+
+
 # 失败重试退避档位（分钟）。越往后越慢，最后一档封顶。
 #
 # 为什么需要退避：failed 不是终态，Engine 每轮都会把整条链路重跑一遍
@@ -449,7 +483,10 @@ class StateStore:
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = f"SELECT * FROM events {where} ORDER BY id DESC LIMIT ? OFFSET ?"
         params.extend([max(1, min(limit, 2000)), max(0, offset)])
-        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+        out = [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+        for row in out:
+            row["detail"] = _mask_detail_secrets(row.get("detail"))
+        return out
 
     def watch_items(self, limit: int = 6) -> list[dict[str, Any]]:
         """首页「需要关注」：仍未终结、也未被人工闭环的失败/等待事件。
