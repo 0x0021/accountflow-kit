@@ -88,6 +88,9 @@ def main() -> int:
     if args.no_dry_run:
         cfg.set("app.dry_run", False)
     setup_logging(cfg)
+    # 容器 PID 1 需回收外部 CLI 派生后过继的孤儿子进程，防止僵尸占满 pids 上限。
+    from core.reaper import ORPHAN_REAPER
+    ORPHAN_REAPER.start()
     log = logging.getLogger("accountflow")
 
     if args.web:

@@ -26,6 +26,7 @@ import time
 from typing import Any
 
 from core.contracts import Notifier, Outcome, WorkItem, WorkSource
+from core.reaper import ORPHAN_REAPER
 from core.timeutil import bounds_ms
 
 log = logging.getLogger(__name__)
@@ -51,13 +52,22 @@ class DwsClient:
         log.info("执行 dws: %s", " ".join(args))
         started = time.monotonic()
         try:
-            proc = subprocess.run(cmd, check=False, capture_output=True,
-                                  text=True, timeout=self.timeout)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True)
         except FileNotFoundError as exc:
             raise DwsError(f"找不到 dws 可执行文件: {self.binary}") from exc
+        try:
+            out, err = proc.communicate(timeout=self.timeout)
         except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.communicate()
             raise DwsError(f"dws 命令超时: {' '.join(args)}") from exc
-        out = proc.stdout.strip()
+        # 后台孤儿回收线程可能已抢先 waitpid 该子进程；补回退出码，避免误判命令失败。
+        if proc.returncode is None:
+            rc = ORPHAN_REAPER.take(proc.pid)
+            if rc is not None:
+                proc.returncode = rc
+        out = (out or "").strip()
         log.debug("dws 完成 (%.0fms): %s", (time.monotonic() - started) * 1000, " ".join(args))
         if proc.returncode != 0:
             if out:
@@ -67,7 +77,7 @@ class DwsClient:
                         return payload
                 except json.JSONDecodeError:
                     pass
-            raise DwsError(f"dws 失败(exit={proc.returncode}): {' '.join(args)}\n{proc.stderr[:400]}")
+            raise DwsError(f"dws 失败(exit={proc.returncode}): {' '.join(args)}\n{(err or '')[:400]}")
         if not out:
             return {}
         try:
@@ -350,6 +360,8 @@ class DwsAuthProbe:
             rc = proc.wait(timeout=5)
         except Exception:  # noqa: BLE001
             rc = -1
+        if rc is None:
+            rc = ORPHAN_REAPER.take(proc.pid)
         with self._lock:
             if rc == 0:
                 self._session = {"state": "ok", "message": "登录成功，登录态已更新，下一轮自动恢复"}
