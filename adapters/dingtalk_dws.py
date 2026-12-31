@@ -49,7 +49,7 @@ class DwsClient:
         if dry_run:
             cmd.append("--dry-run")
         cmd += ["-f", "json", "-y"]
-        log.info("执行 dws: %s", " ".join(args))
+        log.debug("执行 dws: %s", " ".join(args))
         started = time.monotonic()
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
