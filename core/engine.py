@@ -252,7 +252,12 @@ class Engine:
             return
         applied = [h for h in hrs if h.applied]
         primary = applied[0] if applied else hrs[0]
-        outcome.action = "+".join(h.action for h in applied if h.action) or primary.action
+        # 无实际写号动作时（如一个插件跳过 + 另一个等待条件），仍保留各插件 action，
+        # 避免整单 waiting 覆盖掉单个插件自身的 skipped / failed 语义。
+        chosen = applied or hrs
+        outcome.action = "+".join(dict.fromkeys(
+            h.action for h in chosen if h.action
+        )) or primary.action
         if any(h.result == "failed" for h in hrs):
             outcome.result = "failed"
         elif any(h.result == "waiting" for h in hrs):
@@ -274,6 +279,16 @@ class Engine:
             if h.approve_result:
                 outcome.approve_result = h.approve_result
             run.actions.extend(h.actions)
+        # 多插件合并事件附带各插件自身的 result/message，供事件视图按插件还原状态；
+        # 含 transient（如初始密码）时不落逐插件消息。
+        if len(hrs) > 1 and "+" in outcome.action:
+            outcome.detail["plugin_results"] = {
+                h.action: h.result for h in hrs if h.action and h.result
+            }
+            if not outcome.transient:
+                outcome.detail["plugin_messages"] = {
+                    h.action: h.message for h in hrs if h.action and h.message
+                }
 
     def _approve_after_action(
         self, item: WorkItem, o: Outcome, result: RunResult, remark: str, dry_run: bool

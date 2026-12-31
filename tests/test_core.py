@@ -453,6 +453,27 @@ def test_merge_results_transient_not_in_detail(tmp_path):
     assert outcome.transient["initial_password"] == "S3cret!"
 
 
+def test_merge_results_keeps_per_plugin_result_when_none_applied():
+    """无写号动作的多插件结果：整单 waiting，但每个插件的真实 result/message 仍可还原。"""
+    from core.engine import RunResult
+
+    engine = Engine.__new__(Engine)
+    outcome = Outcome(instance_id="iid-mixed")
+    hrs = [
+        HandlerResult(action="acct_skip", result="skipped", message="无账号"),
+        HandlerResult(action="acct_wait", result="waiting", message="等待条件满足"),
+    ]
+    engine._merge_results(outcome, hrs, RunResult())
+    assert outcome.result == "waiting"
+    assert outcome.action == "acct_skip+acct_wait"
+    assert outcome.detail["plugin_results"] == {
+        "acct_skip": "skipped", "acct_wait": "waiting",
+    }
+    assert outcome.detail["plugin_messages"] == {
+        "acct_skip": "无账号", "acct_wait": "等待条件满足",
+    }
+
+
 def test_watch_items_and_manual_dismiss(tmp_path):
     """需要关注过滤已终结工单的过时中间态，人工闭环只改视图表、可恢复。"""
     store = StateStore(tmp_path / "state.sqlite3")
