@@ -496,34 +496,41 @@ class StateStore:
     def _stale_waiting_ids(self, rows: list[dict[str, Any]]) -> set[int]:
         """已终结的 waiting 事件 id（同实例后续有非 waiting 事件 / 账本或队列已终结）。"""
         waiting = {
-            int(r["id"]): str(r.get("instance_id") or "")
+            int(r["id"]): r
             for r in rows if r.get("result") == "waiting" and r.get("id") is not None
         }
-        ids = {iid for iid in waiting.values() if iid}
-        if not ids:
-            return set()
         by_iid: dict[str, list[int]] = {}
-        for rid, iid in waiting.items():
-            by_iid.setdefault(iid, []).append(rid)
-        ph = ",".join("?" for _ in ids)
+        for rid, row in waiting.items():
+            iid = str(row.get("instance_id") or "")
+            if iid:
+                by_iid.setdefault(iid, []).append(rid)
+        if not by_iid:
+            return set()
+        keys = tuple(sorted(by_iid))
+        ph = ",".join("?" for _ in keys)
         stale: set[int] = set()
-        for (iid,) in self.conn.execute(
-            f"SELECT DISTINCT instance_id FROM events WHERE instance_id IN ({ph}) "
+        for row in self.conn.execute(
+            f"SELECT id, ts, instance_id FROM events WHERE instance_id IN ({ph}) "
             "AND result != 'waiting'",
-            tuple(sorted(ids)),
+            keys,
         ):
-            stale.update(by_iid.get(str(iid or ""), []))
+            # 只认「之后」的非 waiting 事件：旧失败事件不能被当作已取代新等待
+            later = (str(row["ts"] or ""), int(row["id"] or 0))
+            for rid in by_iid.get(str(row["instance_id"] or ""), []):
+                w = waiting[rid]
+                if later > (str(w.get("ts") or ""), rid):
+                    stale.add(rid)
         term = sorted(TERMINAL_PROCESSED)
         for (iid,) in self.conn.execute(
             f"SELECT instance_id FROM processed WHERE instance_id IN ({ph}) "
             f"AND status IN ({','.join('?' for _ in term)})",
-            (*sorted(ids), *term),
+            (*keys, *term),
         ):
             stale.update(by_iid.get(str(iid or ""), []))
         for (tid,) in self.conn.execute(
             f"SELECT task_id FROM delay_queue WHERE task_id IN ({ph}) "
             "AND status != 'waiting'",
-            tuple(sorted(ids)),
+            keys,
         ):
             stale.update(by_iid.get(str(tid or ""), []))
         return stale

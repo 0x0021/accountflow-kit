@@ -572,6 +572,7 @@ def test_query_events_waiting_filter_skips_settled_waiting(tmp_path):
         ("2026-12-29 09:15:51", "TODO:100", "甲", "ad_create", "ok"),
         ("2026-12-21 09:30:00", "TODO:200", "乙", "ad_wait_org", "waiting"),
         ("2026-12-21 09:30:00", "TODO:300", "丙", "ad_wait_org", "waiting"),
+        ("2026-12-21 19:00:00", "TODO:400", "丁", "ad_conflict", "failed"),
         ("2026-12-22 09:30:00", "TODO:400", "丁", "ad_wait_org", "waiting"),
     ]
     for ts, iid, name, action, result in rows:
