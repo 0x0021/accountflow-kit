@@ -13,7 +13,6 @@ import importlib
 import logging
 import logging.handlers
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +20,7 @@ from core.config import Config
 from core.engine import Engine
 from core.registry import HandlerRegistry
 from core.timeutil import now_local, poll_interval_seconds
+from core.wakeup import wait_or_wakeup
 
 
 def setup_logging(cfg: Config) -> None:
@@ -126,7 +126,8 @@ def main() -> int:
                 break
             interval = poll_interval_seconds(cfg)
             log.info("休眠 %d 秒后继续", interval)
-            time.sleep(interval)
+            if wait_or_wakeup(interval, cfg.state_db().parent):
+                log.info("收到手动唤醒信号，立即执行下一轮")
     finally:
         engine.close()
     return 0
