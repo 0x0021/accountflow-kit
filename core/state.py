@@ -484,9 +484,49 @@ class StateStore:
         sql = f"SELECT * FROM events {where} ORDER BY id DESC LIMIT ? OFFSET ?"
         params.extend([max(1, min(limit, 2000)), max(0, offset)])
         out = [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+        if result == "waiting":
+            # waiting 是中间态：后续已有终态事件 / 账本或延迟队列已终结的单，
+            # 不能再出现在「结果=等待中」里（否则办完的单永远挂在等待里）。
+            stale = self._stale_waiting_ids(out)
+            out = [r for r in out if int(r.get("id") or 0) not in stale]
         for row in out:
             row["detail"] = _mask_detail_secrets(row.get("detail"))
         return out
+
+    def _stale_waiting_ids(self, rows: list[dict[str, Any]]) -> set[int]:
+        """已终结的 waiting 事件 id（同实例后续有非 waiting 事件 / 账本或队列已终结）。"""
+        waiting = {
+            int(r["id"]): str(r.get("instance_id") or "")
+            for r in rows if r.get("result") == "waiting" and r.get("id") is not None
+        }
+        ids = {iid for iid in waiting.values() if iid}
+        if not ids:
+            return set()
+        by_iid: dict[str, list[int]] = {}
+        for rid, iid in waiting.items():
+            by_iid.setdefault(iid, []).append(rid)
+        ph = ",".join("?" for _ in ids)
+        stale: set[int] = set()
+        for (iid,) in self.conn.execute(
+            f"SELECT DISTINCT instance_id FROM events WHERE instance_id IN ({ph}) "
+            "AND result != 'waiting'",
+            tuple(sorted(ids)),
+        ):
+            stale.update(by_iid.get(str(iid or ""), []))
+        term = sorted(TERMINAL_PROCESSED)
+        for (iid,) in self.conn.execute(
+            f"SELECT instance_id FROM processed WHERE instance_id IN ({ph}) "
+            f"AND status IN ({','.join('?' for _ in term)})",
+            (*sorted(ids), *term),
+        ):
+            stale.update(by_iid.get(str(iid or ""), []))
+        for (tid,) in self.conn.execute(
+            f"SELECT task_id FROM delay_queue WHERE task_id IN ({ph}) "
+            "AND status != 'waiting'",
+            tuple(sorted(ids)),
+        ):
+            stale.update(by_iid.get(str(tid or ""), []))
+        return stale
 
     def watch_items(self, limit: int = 6) -> list[dict[str, Any]]:
         """首页「需要关注」：仍未终结、也未被人工闭环的失败/等待事件。

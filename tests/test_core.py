@@ -560,3 +560,39 @@ def test_query_events_masks_secret_detail(tmp_path):
     ).fetchone()[0]
     assert "Abc12345" in raw
     store.close()
+
+
+def test_query_events_waiting_filter_skips_settled_waiting(tmp_path):
+    """「结果=等待中」只留当前真在等的：已终结（后续事件/账本/队列）的不再命中。"""
+    from core.state import StateStore
+
+    store = StateStore(tmp_path / "state.sqlite3")
+    rows = [
+        ("2026-12-29 09:11:23", "TODO:100", "甲", "ad_wait_org", "waiting"),
+        ("2026-12-29 09:15:51", "TODO:100", "甲", "ad_create", "ok"),
+        ("2026-12-21 09:30:00", "TODO:200", "乙", "ad_wait_org", "waiting"),
+        ("2026-12-21 09:30:00", "TODO:300", "丙", "ad_wait_org", "waiting"),
+        ("2026-12-22 09:30:00", "TODO:400", "丁", "ad_wait_org", "waiting"),
+    ]
+    for ts, iid, name, action, result in rows:
+        store.conn.execute(
+            "INSERT INTO events (ts,instance_id,applicant,action,result) VALUES (?,?,?,?,?)",
+            (ts, iid, name, action, result),
+        )
+    store.conn.execute(
+        "INSERT INTO processed (instance_id,status,created_at,updated_at) VALUES (?,?,?,?)",
+        ("TODO:200", "done", rows[2][0], rows[2][0]),
+    )
+    store.enqueue_delay("TODO:300", task_type="onboard", employee="丙")
+    store.conn.execute("UPDATE delay_queue SET status='done' WHERE task_id='TODO:300'")
+    store.enqueue_delay("TODO:400", task_type="onboard", employee="丁")
+    store.conn.commit()
+
+    waiting = store.query_events(result="waiting")
+    assert {r["instance_id"] for r in waiting} == {"TODO:400"}
+    # 未筛选时历史 waiting 步骤仍保留在时间线里
+    all_rows = store.query_events()
+    assert {r["instance_id"] for r in all_rows if r["result"] == "waiting"} == {
+        "TODO:100", "TODO:200", "TODO:300", "TODO:400",
+    }
+    store.close()
