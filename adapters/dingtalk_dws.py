@@ -25,6 +25,7 @@ import threading
 import time
 from typing import Any
 
+from core.cards import Card, badge, card_from_markdown
 from core.contracts import Notifier, Outcome, WorkItem, WorkSource
 from core.reaper import ORPHAN_REAPER
 from core.timeutil import bounds_ms
@@ -43,6 +44,9 @@ class DwsClient:
         self.binary = binary
         self.timeout = timeout
         self._me_id = ""
+        # 卡片通知本地去重账本（StateStore）；未注入时退化为进程内集合
+        self.notify_store: Any = None
+        self._notified_mem: set[str] = set()
 
     def run(self, args: list[str], *, dry_run: bool = False) -> Any:
         cmd = [self.binary, *args]
@@ -164,7 +168,103 @@ class DwsClient:
         ])
         return self.ok(payload)
 
-    def send_dm(self, user_id: str, markdown: str, *, idempotency_key: str = "") -> bool:
+    # ---------- 卡片通知发送（A2UI） ----------
+    @staticmethod
+    def _find_biz_id(payload: Any) -> str:
+        """从 dws 返回 JSON 里递归找 bizId（+messages-send 结果嵌在 result.result）。"""
+        if isinstance(payload, dict):
+            value = payload.get("bizId")
+            if isinstance(value, str) and value:
+                return value
+            for item in payload.values():
+                found = DwsClient._find_biz_id(item)
+                if found:
+                    return found
+        elif isinstance(payload, list):
+            for item in payload:
+                found = DwsClient._find_biz_id(item)
+                if found:
+                    return found
+        return ""
+
+    def _notification_sent(self, key: str) -> bool:
+        store = self.notify_store
+        if store is not None and hasattr(store, "notification_sent"):
+            try:
+                return bool(store.notification_sent(key))
+            except Exception as exc:  # noqa: BLE001 - 账本异常不影响发送
+                log.warning("通知去重账本查询失败 key=%s: %s", key, exc)
+        return key in self._notified_mem
+
+    def _mark_notification(self, key: str) -> None:
+        store = self.notify_store
+        if store is not None and hasattr(store, "mark_notification"):
+            try:
+                store.mark_notification(key)
+                return
+            except Exception as exc:  # noqa: BLE001 - 账本异常不影响发送
+                log.warning("通知去重账本写入失败 key=%s: %s", key, exc)
+        self._notified_mem.add(key)
+
+    def _send_card_uid(self, uid: str, card: Card) -> bool:
+        """向单个 userId 发送 A2UI 卡片：创建（PROCESSING）后立即 FINISH 完结。"""
+        try:
+            content = json.dumps(
+                [json.dumps(m, ensure_ascii=False) for m in card.messages],
+                ensure_ascii=False,
+            )
+            payload = self.run([
+                "chat", "+messages-send",
+                "--as", "user",
+                "--user", uid,
+                "--a2ui-messages", content,
+                "--card-summary", card.summary or card.title or "通知",
+            ])
+            if not self.ok(payload):
+                log.warning("卡片通知创建失败 uid=%s: %s", uid, str(payload)[:300])
+                return False
+            biz_id = self._find_biz_id(payload)
+            if not biz_id:
+                log.warning("卡片通知创建未返回 bizId uid=%s: %s", uid, str(payload)[:300])
+                return False
+            delta = json.dumps(
+                [json.dumps(m, ensure_ascii=False) for m in card.delta],
+                ensure_ascii=False,
+            )
+            annotations = json.dumps([{
+                "surfaceId": card.surface_id,
+                "componentId": card.artifact_id,
+                "type": "artifact",
+            }], ensure_ascii=False)
+            upd = self.run([
+                "chat", "message", "update-a2ui-card",
+                "--biz-id", biz_id,
+                "--flow-status", "FINISH",
+                "--content", delta,
+                "--a2ui-annotations", annotations,
+            ])
+            if not self.ok(upd):
+                log.warning("卡片通知完结失败 uid=%s bizId=%s: %s",
+                            uid, biz_id, str(upd)[:300])
+                return False
+            log.info("卡片通知已发送 uid=%s title=%s bizId=%s", uid, card.title, biz_id)
+            return True
+        except DwsError as exc:
+            log.warning("卡片通知发送异常 uid=%s: %s", uid, exc)
+            return False
+
+    def send_dm(self, user_id: str, markdown: str, *, idempotency_key: str = "",
+                card: Card | None = None) -> bool:
+        if card is not None:
+            dedupe_key = f"card:{idempotency_key}:{user_id}" if idempotency_key else ""
+            if dedupe_key and self._notification_sent(dedupe_key):
+                log.info("卡片通知已发送过，跳过 uid=%s key=%s", user_id, idempotency_key)
+                return True
+            if not self._send_card_uid(user_id, card):
+                return False
+            if dedupe_key:
+                self._mark_notification(dedupe_key)
+            return True
         args = ["chat", "+messages-send", "--as", "user", "--user", user_id,
                 "--markdown", "--message", markdown]
         if idempotency_key:
@@ -248,9 +348,19 @@ class DingTalkNotifier:
                 f"- 账号：`{outcome.username or '—'}`\n"
                 f"- 说明：{outcome.message or '—'}\n"
                 f"- 工单：`{outcome.instance_id}`")
+        status, theme = badge(res)
+        card = card_from_markdown(
+            f"{outcome.instance_id}|{outcome.action}|{res}", text,
+            status=status, theme=theme,
+            summary=f"{outcome.action or '账号维护'}：{status}",
+        )
         ok = False
         for uid in [u.strip() for u in str(users).split(",") if u.strip()]:
-            if self.dws.send_dm(uid, text, idempotency_key=f"notify-{outcome.instance_id}-{outcome.action}-{res}"):
+            if self.dws.send_dm(
+                uid, text,
+                idempotency_key=f"notify-{outcome.instance_id}-{outcome.action}-{res}",
+                card=card,
+            ):
                 ok = True
         return ok
 

@@ -88,6 +88,10 @@ class Engine:
         self.store = store or StateStore(cfg.state_db(), cfg)
         self.registry = registry or HandlerRegistry()
         self.services: dict[str, Any] = dict(services or {})
+        # 卡片通知去重账本：A2UI 创建接口不支持幂等键，改由本地 notifications 表兜底
+        dws = self.services.get("dws")
+        if dws is not None and hasattr(dws, "notify_store"):
+            dws.notify_store = self.store
         self.settings_spec = build_settings_spec(
             [s for h in self.registry.handlers(include_disabled=True) for s in h.settings_spec()]
         )

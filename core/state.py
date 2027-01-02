@@ -184,6 +184,10 @@ class StateStore:
                 title        TEXT NOT NULL DEFAULT '',
                 dismissed_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS notifications (
+                key          TEXT PRIMARY KEY,
+                ts           TEXT NOT NULL
+            );
             """
         )
         self._migrate_processed()
@@ -418,6 +422,20 @@ class StateStore:
 
     def reset_settings(self) -> None:
         self.conn.execute("DELETE FROM settings")
+        self.conn.commit()
+
+    # ---------- 卡片通知去重（A2UI 不支持幂等键，改由本地账本兜底） ----------
+    def notification_sent(self, key: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM notifications WHERE key=? LIMIT 1", (key,)
+        ).fetchone()
+        return row is not None
+
+    def mark_notification(self, key: str) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO notifications(key, ts) VALUES(?, ?)",
+            (key, self._now()),
+        )
         self.conn.commit()
 
     # ---------- 审计与事件 ----------

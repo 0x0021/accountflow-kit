@@ -12,6 +12,7 @@ core/engine.py          通用编排器（不含业务知识）
 core/state.py           SQLite 账本 / 事件 / 设置 / 通用延迟队列
 core/registry.py        插件注册表
 core/config.py          开放配置 + 运行期设置
+core/cards.py           A2UI 互动卡片通知构建（标题/状态标签/对齐事实行）
 core/webui*.py          通用 Web 控制台（事件/统计/日志/设置/导出）
 adapters/dingtalk_dws.py 钉钉 dws 参考实现（已脱敏）
 plugins/example_account.py 最小业务插件示例
