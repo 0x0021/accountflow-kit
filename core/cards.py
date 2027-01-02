@@ -1,13 +1,14 @@
 """钉钉 A2UI 通知卡片构建。
 
-所有主动推送统一走卡片：标题 + 状态标签 + 导语 Markdown + 事实行 + 补充说明。
-事实行是两列对齐的键值表：每行 Row(标签 Text, 值 Markdown)，标签列按全表
-最长标签统一权重、值列占满剩余宽度，所有值左边缘严格对齐；值列用 Markdown
-以保留账号/密码的反引号代码样式与可复制性（2027-01-02 排版重做）。
+所有主动推送统一走卡片：标题 + 状态标签 + 导语 Markdown + 事实面板 + 补充说明。
+排布遵循钉钉 AI 卡片 Detail 模式的键值行约定：标题行 `Row(Text weight=1 + Tag)`；
+事实行 `Row(align=start, gap=8)`，标签用不带 weight 的次要色 `Text`（带冒号），
+值用 `Text(weight=1)` 占满剩余宽度——标签自然宽度、值紧随其后并自动换行。
+事实区放在一块浅色圆角 `Card` 面板里，与导语/补充说明形成层次。
 """
 from __future__ import annotations
 
-import math
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -51,12 +52,14 @@ class Card:
     text: str = ""
 
 
-def _display_units(text: str) -> float:
-    """估算标签的视觉宽度（以 1 个中文字宽为 1 单位）。"""
-    units = 0.0
-    for ch in str(text or ""):
-        units += 1.0 if ord(ch) > 0x2E7F else 0.58
-    return units
+def _plain_value(text: str) -> str:
+    """去掉行内代码/强调的外壳，供纯 Text 组件展示（Text 不解析 Markdown）。"""
+    s = str(text or "").strip()
+    if len(s) > 2 and s.startswith("`") and s.endswith("`"):
+        s = s[1:-1]
+    elif len(s) > 4 and s.startswith("**") and s.endswith("**"):
+        s = s[2:-2]
+    return re.sub(r"`([^`]*)`", r"\1", s).strip()
 
 
 def build_card(
@@ -72,10 +75,10 @@ def build_card(
     summary: str = "",
     fallback_text: str = "",
 ) -> Card:
-    """构建静态 A2UI 卡片（标题/状态/导语/事实行/说明/页脚）。
+    """构建静态 A2UI 卡片（标题/状态/导语/事实面板/说明/页脚）。
 
-    facts 的每个元素是 (标签, 值)，值允许使用 Markdown（例如反引号包账号/密码）。
-    事实行各用一个 Markdown 组件，所有行文本起点一致，天然对齐。
+    facts 的每个元素是 (标签, 值)；值可带反引号/加粗（来自 Markdown 模板），
+    渲染为纯 Text 时去掉外壳。
     """
     surface_id = "vpn-card-" + uuid.uuid4().hex[:16]
     comps: list[dict[str, Any]] = []
@@ -108,28 +111,26 @@ def build_card(
     ]
     if clean_facts:
         fact_ids: list[str] = []
-        # 标签列宽按整张表最长标签统一（含半字余量），值列吃满剩余宽度；
-        # 各行权重相同，因此所有值的左边缘落在同一位置。
-        max_units = max((_display_units(k) for k, _ in clean_facts), default=0.0)
-        label_w = max(2, math.ceil(max_units + 0.6))
-        value_w = max(8, 20 - label_w)
         for i, (label, value) in enumerate(clean_facts):
             rid = f"row{i}"
             kid = f"k{i}"
             vid = f"v{i}"
             fact_ids.append(rid)
+            shown = _plain_value(value)
             if label:
+                label_text = label if label.endswith(("：", ":")) else f"{label}："
                 comps.append({
                     "id": rid, "component": "Row", "gap": 8, "align": "start",
                     "children": [kid, vid],
                 })
                 comps.append({
-                    "id": kid, "component": "Text", "text": label,
-                    "colorToken": "common_level2_base_color", "weight": label_w,
+                    "id": kid, "component": "Text", "text": label_text,
+                    "colorToken": "common_level2_base_color",
                 })
                 comps.append({
-                    "id": vid, "component": "Markdown", "content": value,
-                    "weight": value_w,
+                    "id": vid, "component": "Text", "text": shown,
+                    "colorToken": "common_level1_base_color",
+                    "weight": 1, "maxLine": 10,
                 })
             else:
                 comps.append({
@@ -137,13 +138,21 @@ def build_card(
                     "children": [vid],
                 })
                 comps.append({
-                    "id": vid, "component": "Markdown", "content": value,
-                    "weight": 1,
+                    "id": vid, "component": "Text", "text": shown,
+                    "colorToken": "common_level1_base_color",
+                    "weight": 1, "maxLine": 10,
                 })
         comps.append({
-            "id": "facts", "component": "Column", "gap": 6, "children": fact_ids,
+            "id": "facts", "component": "Column", "gap": 8, "children": fact_ids,
         })
-        root_children.append("facts")
+        comps.append({
+            "id": "factsCard", "component": "Card", "padding": 12,
+            "cornerRadius": 8, "borderWidth": 0.5,
+            "backgroundColorToken": "common_fg_z1_color",
+            "borderColorToken": "common_line_hard_color",
+            "child": "facts",
+        })
+        root_children.append("factsCard")
 
     if notes:
         comps.append({"id": "notes", "component": "Markdown", "content": notes})
