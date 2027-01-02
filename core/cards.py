@@ -1,11 +1,13 @@
 """钉钉 A2UI 通知卡片构建。
 
 所有主动推送统一走卡片：标题 + 状态标签 + 导语 Markdown + 事实行 + 补充说明。
-事实行用独立 Markdown 组件承载「**标签：** 值」，全部左对齐——避免用
-Text 列排键值对时因标签宽度不同导致值起点参差不齐。
+事实行是两列对齐的键值表：每行 Row(标签 Text, 值 Markdown)，标签列按全表
+最长标签统一权重、值列占满剩余宽度，所有值左边缘严格对齐；值列用 Markdown
+以保留账号/密码的反引号代码样式与可复制性（2027-01-02 排版重做）。
 """
 from __future__ import annotations
 
+import math
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -47,6 +49,14 @@ class Card:
     delta: list[dict[str, Any]]
     artifact_id: str = "lead"
     text: str = ""
+
+
+def _display_units(text: str) -> float:
+    """估算标签的视觉宽度（以 1 个中文字宽为 1 单位）。"""
+    units = 0.0
+    for ch in str(text or ""):
+        units += 1.0 if ord(ch) > 0x2E7F else 0.58
+    return units
 
 
 def build_card(
@@ -98,13 +108,40 @@ def build_card(
     ]
     if clean_facts:
         fact_ids: list[str] = []
+        # 标签列宽按整张表最长标签统一（含半字余量），值列吃满剩余宽度；
+        # 各行权重相同，因此所有值的左边缘落在同一位置。
+        max_units = max((_display_units(k) for k, _ in clean_facts), default=0.0)
+        label_w = max(2, math.ceil(max_units + 0.6))
+        value_w = max(8, 20 - label_w)
         for i, (label, value) in enumerate(clean_facts):
-            cid = f"fact{i}"
-            fact_ids.append(cid)
-            content = f"**{label}：** {value}" if label else value
-            comps.append({"id": cid, "component": "Markdown", "content": content})
+            rid = f"row{i}"
+            kid = f"k{i}"
+            vid = f"v{i}"
+            fact_ids.append(rid)
+            if label:
+                comps.append({
+                    "id": rid, "component": "Row", "gap": 8, "align": "start",
+                    "children": [kid, vid],
+                })
+                comps.append({
+                    "id": kid, "component": "Text", "text": label,
+                    "colorToken": "common_level2_base_color", "weight": label_w,
+                })
+                comps.append({
+                    "id": vid, "component": "Markdown", "content": value,
+                    "weight": value_w,
+                })
+            else:
+                comps.append({
+                    "id": rid, "component": "Row", "gap": 8, "align": "start",
+                    "children": [vid],
+                })
+                comps.append({
+                    "id": vid, "component": "Markdown", "content": value,
+                    "weight": 1,
+                })
         comps.append({
-            "id": "facts", "component": "Column", "gap": 4, "children": fact_ids,
+            "id": "facts", "component": "Column", "gap": 6, "children": fact_ids,
         })
         root_children.append("facts")
 

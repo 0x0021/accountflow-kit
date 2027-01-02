@@ -17,6 +17,23 @@ def _comps(card):
     return {c["id"]: c for c in card.messages[1]["updateComponents"]["components"]}
 
 
+def _fact_rows(card):
+    """提取事实区为 [(标签, 值)]，并校验各行两列权重一致（值左对齐）。"""
+    comps = _comps(card)
+    rows, kw, vw = [], set(), set()
+    for rid in comps["facts"]["children"]:
+        kids = comps[rid]["children"]
+        if len(kids) == 2:
+            k, v = comps[kids[0]], comps[kids[1]]
+            kw.add(k["weight"])
+            vw.add(v["weight"])
+            rows.append((k["text"], v["content"]))
+        else:
+            rows.append(("", comps[kids[0]]["content"]))
+    assert len(kw) <= 1 and len(vw) <= 1
+    return rows
+
+
 def test_card_from_markdown_parses_header_and_fact_rows():
     md = (
         "**【账号开通】ok**\n\n"
@@ -29,10 +46,10 @@ def test_card_from_markdown_parses_header_and_fact_rows():
     assert comps["title"]["text"] == "账号开通"
     assert comps["status"] == {"id": "status", "component": "Tag",
                                "text": "成功", "theme": "green"}
-    assert [comps[i]["content"] for i in comps["facts"]["children"]] == [
-        "**申请人：** 张三",
-        "**账号：** `zhangsan`",
-        "**工单：** `OA:1`",
+    assert _fact_rows(card) == [
+        ("申请人", "张三"),
+        ("账号", "`zhangsan`"),
+        ("工单", "`OA:1`"),
     ]
     assert card.messages[0]["createSurface"]["catalogId"] == CATALOG_ID
     assert card.delta[0]["updateDataModel"]["path"] == "/meta/finished"
@@ -112,6 +129,4 @@ def test_notifier_sends_card_payload():
     comps = _comps(card)
     assert comps["title"]["text"] == "账号开通"
     assert comps["status"]["theme"] == "green"
-    assert "**账号：** `zhangsan`" in [
-        comps[i]["content"] for i in comps["facts"]["children"]
-    ]
+    assert ("账号", "`zhangsan`") in _fact_rows(card)
